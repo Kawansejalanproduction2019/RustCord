@@ -32,26 +32,20 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.61",
+    version: "0.4.62-fork.1",
     date: (2026, 12, 27),
     sections: &[
         Section {
             kind: Kind::New,
-            changes: &[
-                ("Your ideas, built.", "Nearly everything asked for in the community server's event is in, and much more than fits here."),
-                ("A look of your own.", "Colours that move, your own background picture, fonts and app icons: Settings → Appearance."),
-                ("A command palette.", "Ctrl + Shift + P finds any setting, plugin, theme or action by its name."),
-                ("19 more plugins.", "Among them VolumeBooster, VoiceEffects, MessageFilter, ImageZoom and VcNarrator."),
-                ("More for pictures.", "Edit one before you send it, copy the text in it, or browse everything a chat has shared."),
-            ],
+            changes: &[("Windows x64 builds from the fork.", "This fork's CI now builds and uploads the Windows x64 installer alongside the ARM64 one.")],
         },
         Section {
             kind: Kind::Improved,
-            changes: &[("Search, like on Discord.", "Each server and DM remembers its own search, and Enter searches right away.")],
+            changes: &[("Updates come from the fork.", "The updater now checks this fork's releases instead of upstream, so fork fixes are not overwritten.")],
         },
         Section {
             kind: Kind::Fixed,
-            changes: &[("Sound that went missing.", "Calls and videos find your speakers again after you unplug or switch them.")],
+            changes: &[("Deleted messages stay in the log.", "MessageLogger keeps deleted messages when you switch channels or restart, as your retention setting says.")],
         },
     ],
 };

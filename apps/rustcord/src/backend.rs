@@ -55,7 +55,7 @@ pub enum Command {
     EndSession { token: String, done: Option<std::sync::mpsc::Sender<()>> },
     FetchMessages { channel: Id, page: crate::store::Page },
     /// Read a channel's saved history from disk for the UI (off its thread).
-    LoadCachedMessages { account: Id, channel: Id },
+    LoadCachedMessages { account: Id, channel: Id, deleted_before: u64 },
     /// Messages around one (paced like history), answered as `Event::Api`.
     FetchAround { tag: String, channel: Id, around: Id, limit: u8 },
     Send(OutgoingMessage),
@@ -2316,10 +2316,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     em.emit(Event::Messages { channel, page, result: result.map_err(|e| format!("{e:#}")) });
                 });
             }
-            Command::LoadCachedMessages { account, channel } => {
+            Command::LoadCachedMessages { account, channel, deleted_before } => {
                 let em = em.clone();
                 tokio::spawn(async move {
-                    let list = tokio::task::spawn_blocking(move || crate::cache::load_messages(account, channel)).await.ok().flatten();
+                    let list = tokio::task::spawn_blocking(move || crate::cache::load_messages(account, channel, deleted_before)).await.ok().flatten();
                     em.emit(Event::CachedMessages { channel, list });
                 });
             }

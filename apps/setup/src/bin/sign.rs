@@ -113,6 +113,14 @@ fn save(path: &std::path::Path, secret: &[u8; 32]) -> Result<(), String> {
 }
 
 fn load(which: Which) -> Result<ed25519_dalek::SigningKey, String> {
+    // Fork CI: the secret key arrives as hex in an Actions secret, never in
+    // the repository. Locally the DPAPI-sealed key file below is used.
+    if which == Which::Update {
+        if let Ok(hex) = std::env::var("RUSTCORD_UPDATE_KEY_HEX") {
+            let secret: [u8; 32] = unhex(hex.trim()).and_then(|b| b.try_into().ok()).ok_or("RUSTCORD_UPDATE_KEY_HEX isn't 64 hex digits")?;
+            return Ok(ed25519_dalek::SigningKey::from_bytes(&secret));
+        }
+    }
     let path = key_file(which)?;
     let sealed = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let secret: [u8; 32] = dpapi::open(&sealed).and_then(|b| b.try_into().ok()).ok_or("the key file isn't one sealed by this Windows account")?;

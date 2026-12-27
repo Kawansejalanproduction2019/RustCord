@@ -2,7 +2,8 @@
 # README's Quick Start builds it from source, so a change that breaks the
 # Windows build shows up on its pull request. It builds the installer too,
 # with build-installer.cmd and checks it installs without questions. Only the
-# ARM64 installer ships from here. The maintainer builds x64 locally.
+# Fork: both installers ship from here as artifacts, signed when the
+# fork update-key secret is present.
 name: Windows build
 
 on:
@@ -55,6 +56,8 @@ jobs:
           - runner: windows-11-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    env:
+      RUSTCORD_UPDATE_KEY_HEX: ${{ secrets.RUSTCORD_UPDATE_KEY_HEX }}
     steps:
       - &checkout
         uses: actions/checkout@v7
@@ -151,6 +154,18 @@ jobs:
           if (Test-Path $key) { throw 'The silent uninstall left the Installed apps entry' }
           'Removed again'
 
+      # Fork: sign with the fork update key from an Actions secret. Without
+      # the secret the installer stays unsigned and installed copies refuse
+      # it as an update, which is the safe failure.
+      - name: Sign the installer for the fork updater
+        if: ${{ env.RUSTCORD_UPDATE_KEY_HEX != '' }}
+        shell: pwsh
+        run: |
+          $setup = Get-Item dist\RustCordSetup-*.exe | Select-Object -First 1
+          $version = $setup.BaseName -replace '^RustCordSetup-' -replace '-arm64$'
+          target\release\rustcord-sign.exe sign $setup.FullName $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@v7
         if: matrix.arch == 'arm64'
         with:
@@ -158,6 +173,20 @@ jobs:
           path: |
             dist/*-arm64.exe
             dist/*-arm64.exe.sha256
+            dist/*-arm64.exe.sig
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.arch == 'x64'
+        with:
+          name: rustcord-windows-x64
+          path: |
+            dist/RustCordSetup-*.exe
+            dist/RustCordSetup-*.exe.sha256
+            dist/RustCordSetup-*.exe.sig
+            !dist/*-arm64.exe
+            !dist/*-arm64.exe.sha256
+            !dist/*-arm64.exe.sig
           if-no-files-found: error
 
   test:
@@ -191,12 +220,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: rustcord-windows-arm64
+          pattern: rustcord-windows-*
           path: dist
+          merge-multiple: true
 
       - name: Attach to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release upload "$TAG" dist/*-arm64.exe dist/*-arm64.exe.sha256 --clobber
+        run: gh release upload "$TAG" dist/*.exe dist/*.exe.sha256 dist/*.exe.sig --clobber

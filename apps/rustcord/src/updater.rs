@@ -66,32 +66,33 @@ use std::time::{Duration, Instant};
 use crate::team_message::Mailbox;
 
 /// The latest published (not draft, not pre-release) release.
-const LATEST: &str = "https://api.github.com/repos/VRonGitHub/RustCord/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/Kawansejalanproduction2019/RustCord/releases/latest";
 /// The newest published releases, betas included (for "Get beta updates").
-const RECENT: &str = "https://api.github.com/repos/VRonGitHub/RustCord/releases?per_page=20";
+const RECENT: &str = "https://api.github.com/repos/Kawansejalanproduction2019/RustCord/releases?per_page=20";
 /// The public page that redirects to the latest release's tag: read when the
 /// API's allowance (60 an hour per address without a login) is used up (#275),
 /// and opened by the green button of a copy that doesn't update itself.
-pub const LATEST_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases/latest";
+pub const LATEST_PAGE: &str = "https://github.com/Kawansejalanproduction2019/RustCord/releases/latest";
 /// Where downloads come from (nothing else is installed).
-const DOWNLOADS: &str = "https://github.com/VRonGitHub/RustCord/releases/download/";
-pub const RELEASES_PAGE: &str = "https://github.com/VRonGitHub/RustCord/releases";
+const DOWNLOADS: &str = "https://github.com/Kawansejalanproduction2019/RustCord/releases/download/";
+pub const RELEASES_PAGE: &str = "https://github.com/Kawansejalanproduction2019/RustCord/releases";
 /// RustCord's GitHub page (Settings → About → GitHub).
-pub const REPO_PAGE: &str = "https://github.com/VRonGitHub/RustCord";
+pub const REPO_PAGE: &str = "https://github.com/Kawansejalanproduction2019/RustCord";
 /// The public half of RustCord's update key. A download is installed only
 /// with a `.sig` made with its secret half (`rustcord-sign` in apps/setup, run
 /// on the maintainer's PC by build-installer.cmd for the Windows installer and
 /// by sign-release-downloads.ps1 for the Linux and macOS downloads): publishing
 /// a release on GitHub, the account's or a stolen login's, isn't enough to put
 /// code on every installed RustCord.
-const UPDATE_KEY: [u8; 32] = [
-    0xcf, 0x95, 0x49, 0x8b, 0x3f, 0xfe, 0xd4, 0xcd, 0x28, 0xdc, 0x07, 0x77, 0x41, 0x33, 0x30, 0x14,
-    0x65, 0x5a, 0xf6, 0x0b, 0xa2, 0x92, 0x9f, 0x45, 0x5a, 0x8c, 0x26, 0x12, 0x45, 0xe9, 0xf0, 0x5a,
-];
-/// The newest version numbers, `{"stable":"0.4.57","beta":"0.4.58-beta.1"}`: a
-/// static file on RustCord's website, written by its build (website/build.mjs)
-/// on every release. A message from the RustCord team may be beside them.
-const NEWEST: &str = "https://rustcord.app/latest.json";
+// Fork release key: replace these zero bytes with the public key printed by
+// `rustcord-sign keygen` on the fork maintainer's PC before the first fork
+// release. Until then no download verifies, so no update is installed.
+const UPDATE_KEY: [u8; 32] = [0; 32];
+/// Fork: upstream's rustcord.app/latest.json is not read. It names upstream
+/// versions and can carry upstream team messages, neither of which applies to
+/// this fork. Update checks go to the fork's GitHub releases on the normal
+/// schedule instead; the only cost is losing the minutes-fast trigger.
+const NEWEST: Option<&str> = None;
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 /// Between two checks on GitHub, and between two looks at [`NEWEST`].
 const EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -756,7 +757,7 @@ fn run(status: &Mutex<Status>, wake: &Receiver<Ask>, ctx: &eframe::egui::Context
 /// check on GitHub, finds it.
 pub async fn newest_file(client: &reqwest::Client) -> Option<serde_json::Value> {
     // (Dev aid: another address.)
-    let url = crate::diagnostics::dev_var("RUSTCORD_DEV_NEWEST").unwrap_or_else(|_| NEWEST.into());
+    let url = crate::diagnostics::dev_var("RUSTCORD_DEV_NEWEST").ok().or_else(|| NEWEST.map(str::to_string))?;
     let mut answer = client.get(url).timeout(Duration::from_secs(20)).send().await.and_then(|r| r.error_for_status()).ok()?;
     let mut body = Vec::new();
     while let Some(part) = answer.chunk().await.ok()? {
@@ -1153,7 +1154,7 @@ mod tests {
 
     #[test]
     fn the_release_page_names_the_latest_release() {
-        let r = release_at("https://github.com/VRonGitHub/RustCord/releases/tag/v0.4.48").unwrap();
+        let r = release_at("https://github.com/Kawansejalanproduction2019/RustCord/releases/tag/v0.4.48").unwrap();
         assert_eq!(r["tag_name"], "v0.4.48");
         let urls: Vec<&str> = r["assets"].as_array().unwrap().iter().filter_map(|a| a["browser_download_url"].as_str()).collect();
         let (setup, archive) = if cfg!(target_arch = "aarch64") {
@@ -1163,13 +1164,13 @@ mod tests {
         };
         for file in [setup, archive] {
             for suffix in ["", ".sha256", ".sig"] {
-                let url = format!("https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/{file}{suffix}");
+                let url = format!("https://github.com/Kawansejalanproduction2019/RustCord/releases/download/v0.4.48/{file}{suffix}");
                 assert!(urls.contains(&url.as_str()));
             }
         }
-        assert!(urls.contains(&"https://github.com/VRonGitHub/RustCord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
+        assert!(urls.contains(&"https://github.com/Kawansejalanproduction2019/RustCord/releases/download/v0.4.48/RustCord-0.4.48-macos-universal.dmg"));
         // (Not redirected: no tag, no release.)
-        assert!(release_at("https://github.com/VRonGitHub/RustCord/releases/latest").is_none());
+        assert!(release_at("https://github.com/Kawansejalanproduction2019/RustCord/releases/latest").is_none());
         assert!(release_at("https://example.com/releases/tag/v9").is_none());
     }
     use super::{named_version, newer, previous, release_at, signed_by, update_message, work_dir, Status, UPDATE_KEY};
@@ -1204,6 +1205,16 @@ mod tests {
         assert_eq!(named_version(&serde_json::json!({ "stable": 4 }), false), None);
         assert_eq!(named_version(&serde_json::json!({ "stable": "9".repeat(41) }), false), None);
         assert_eq!(named_version(&serde_json::json!([]), true), None);
+    }
+
+    #[test]
+    fn fork_versions_order_between_upstream_releases() {
+        // Fork of upstream 0.4.61 ships as 0.4.62-fork.1: newer than the
+        // upstream base, older than upstream 0.4.62 itself.
+        assert!(newer("0.4.62-fork.1", "0.4.61"));
+        assert!(newer("0.4.62-fork.2", "0.4.62-fork.1"));
+        assert!(!newer("0.4.62-fork.1", "0.4.62"));
+        assert!(!newer("0.4.62-fork.1", "0.4.62-fork.1"));
     }
 
     #[test]
@@ -1346,11 +1357,11 @@ mod tests {
     #[test]
     fn release_pages_open_without_asking_only_when_they_are_rustcords() {
         let page = super::release_page("0.4.50-beta.1");
-        assert_eq!(page, "https://github.com/VRonGitHub/RustCord/releases/tag/v0.4.50-beta.1");
+        assert_eq!(page, "https://github.com/Kawansejalanproduction2019/RustCord/releases/tag/v0.4.50-beta.1");
         assert!(super::is_release_page(&page));
-        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v"));
-        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v1/../../../evil"));
-        assert!(!super::is_release_page("https://github.com/VRonGitHub/RustCord/releases/tag/v1.0?x=https://evil"));
+        assert!(!super::is_release_page("https://github.com/Kawansejalanproduction2019/RustCord/releases/tag/v"));
+        assert!(!super::is_release_page("https://github.com/Kawansejalanproduction2019/RustCord/releases/tag/v1/../../../evil"));
+        assert!(!super::is_release_page("https://github.com/Kawansejalanproduction2019/RustCord/releases/tag/v1.0?x=https://evil"));
         assert!(!super::is_release_page("https://github.com/someone/RustCord/releases/tag/v0.4.50"));
     }
 

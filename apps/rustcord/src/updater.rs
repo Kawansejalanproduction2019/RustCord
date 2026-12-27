@@ -84,10 +84,13 @@ pub const REPO_PAGE: &str = "https://github.com/Kawansejalanproduction2019/RustC
 /// by sign-release-downloads.ps1 for the Linux and macOS downloads): publishing
 /// a release on GitHub, the account's or a stolen login's, isn't enough to put
 /// code on every installed RustCord.
-// Fork release key: replace these zero bytes with the public key printed by
-// `rustcord-sign keygen` on the fork maintainer's PC before the first fork
-// release. Until then no download verifies, so no update is installed.
-const UPDATE_KEY: [u8; 32] = [0; 32];
+// Fork release key: the fork's own key pair, generated for this fork. Its
+// secret half lives only in the fork's RUSTCORD_UPDATE_KEY_HEX Actions
+// secret (and the maintainer's offline backup), never in this repository.
+const UPDATE_KEY: [u8; 32] = [
+    0x41, 0x28, 0xd0, 0x23, 0xbf, 0x73, 0x1e, 0x90, 0xb1, 0x09, 0x9b, 0xd0, 0x91, 0xd6, 0xd6, 0x59,
+    0x4e, 0xfb, 0x65, 0x21, 0x19, 0xef, 0x35, 0x23, 0x08, 0xa3, 0xe4, 0xa7, 0x49, 0xdf, 0xa9, 0x08,
+];
 /// Fork: upstream's rustcord.app/latest.json is not read. It names upstream
 /// versions and can carry upstream team messages, neither of which applies to
 /// this fork. Update checks go to the fork's GitHub releases on the normal

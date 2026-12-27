@@ -12,7 +12,7 @@
 //! Linux and macOS they are stored as is, in a folder only this user can open
 //! (see [`make_folders_private`]).
 
-use discord::model::{Id, Message};
+use discord::model::{DeletedStyle, Id, Message};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -178,12 +178,42 @@ pub fn adopt_legacy(account: Id) {
     }
 }
 
-/// The channel's last cached page (oldest → newest), if any.
-pub fn load_messages(account: Id, channel: Id) -> Option<Vec<Message>> {
-    let bytes = seal::open(&std::fs::read(dir(account)?.join(format!("{channel}.bin"))).ok()?)?;
-    let mut list: Vec<Message> = serde_json::from_slice(&bytes).ok()?;
+/// A cached page as written: the messages, and which of them only
+/// MessageLogger holds (deleted, with the style and when it was kept).
+/// Older files are the bare message list; their deleted messages were
+/// written unmarked, so they read back as ordinary ones until the fresh
+/// page replaces them, as before.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedPage {
+    messages: Vec<Message>,
+    #[serde(default)]
+    deleted: Vec<(Id, bool, u64)>,
+}
+
+fn decode_page(bytes: &[u8], deleted_before: u64) -> Option<Vec<Message>> {
+    let page: CachedPage = serde_json::from_slice(bytes)
+        .or_else(|_| serde_json::from_slice::<Vec<Message>>(bytes).map(|messages| CachedPage { messages, deleted: Vec::new() }))
+        .ok()?;
+    let mut list = page.messages;
+    for (id, overlay, at) in page.deleted {
+        if at < deleted_before {
+            list.retain(|m| m.id != id);
+        } else if let Some(m) = list.iter_mut().find(|m| m.id == id) {
+            m.meta.deleted = true;
+            m.meta.deleted_style = if overlay { DeletedStyle::Overlay } else { DeletedStyle::Text };
+            m.meta.deleted_at = at;
+        }
+    }
     list.sort_by_key(|m| m.id);
     (!list.is_empty()).then_some(list)
+}
+
+/// The channel's last cached page (oldest → newest), if any.
+/// MessageLogger-kept messages kept before `deleted_before` (Unix
+/// seconds, the log's retention) are left out.
+pub fn load_messages(account: Id, channel: Id, deleted_before: u64) -> Option<Vec<Message>> {
+    let bytes = seal::open(&std::fs::read(dir(account)?.join(format!("{channel}.bin"))).ok()?)?;
+    decode_page(&bytes, deleted_before)
 }
 
 /// Write then rename, so a half-written file is never read.
@@ -194,25 +224,38 @@ fn write_atomically(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
-/// Remember a channel's newest messages (in the background): a page, or
-/// everything from today if there's more.
-pub fn save_messages(account: Id, channel: Id, list: &[Message]) {
+fn encode_page(list: &[Message], keep_deleted: bool, now: u64) -> Option<Vec<u8>> {
     let today = crate::store::today_start_id();
-    let keep: Vec<Message> = list
+    let messages: Vec<Message> = list
         .iter()
         .rev()
-        .filter(|m| !m.meta.pending && !m.meta.failed)
+        .filter(|m| !m.meta.pending && !m.meta.failed && (keep_deleted || !m.meta.deleted))
         .enumerate()
         .take_while(|(i, m)| *i < PER_CHANNEL || m.id >= today)
         .map(|(_, m)| m.clone())
         .take(MAX_PER_CHANNEL)
         .collect();
-    if keep.is_empty() {
-        return;
+    if messages.is_empty() {
+        return None;
     }
+    let deleted = messages
+        .iter()
+        .filter(|m| m.meta.deleted)
+        .map(|m| (m.id, m.meta.deleted_style == DeletedStyle::Overlay, if m.meta.deleted_at == 0 { now } else { m.meta.deleted_at }))
+        .collect();
+    serde_json::to_vec(&CachedPage { messages, deleted }).ok()
+}
+
+/// Remember a channel's newest messages (in the background): a page, or
+/// everything from today if there's more. MessageLogger-kept messages are
+/// only written when the log itself is kept past closing (`keep_deleted`);
+/// otherwise a deleted message must not come back from disk unmarked.
+pub fn save_messages(account: Id, channel: Id, list: &[Message], keep_deleted: bool) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let Some(page) = encode_page(list, keep_deleted, now) else { return };
     let _ = std::thread::Builder::new().name("rustcord-cache".into()).spawn(move || {
         let Some(d) = dir(account) else { return };
-        let Some(sealed) = serde_json::to_vec(&keep).ok().and_then(|json| seal::seal(&json)) else { return };
+        let Some(sealed) = seal::seal(&page) else { return };
         write_atomically(&d.join(format!("{channel}.bin")), &sealed);
         prune(&d);
     });
@@ -417,6 +460,31 @@ pub fn clear_shared() {
 #[cfg(test)]
 mod tests {
     use super::seal;
+    use discord::model::{DeletedStyle, Id, Message};
+
+    #[test]
+    fn cached_deleted_messages_keep_their_mark_and_retention() {
+        let mut deleted = Message { id: Id(2), content: "gone".into(), ..Default::default() };
+        deleted.meta.deleted = true;
+        deleted.meta.deleted_style = DeletedStyle::Overlay;
+        deleted.meta.deleted_at = 100;
+        let list = [Message { id: Id(1), ..Default::default() }, deleted];
+        // Kept past closing: written marked, read back marked.
+        let page = super::encode_page(&list, true, 200).unwrap();
+        let back = super::decode_page(&page, 0).unwrap();
+        assert_eq!(back.len(), 2);
+        assert!(back[1].meta.deleted && back[1].meta.deleted_style == DeletedStyle::Overlay && back[1].meta.deleted_at == 100);
+        // Past the retention: left out.
+        let back = super::decode_page(&page, 101).unwrap();
+        assert_eq!(back.iter().map(|m| m.id).collect::<Vec<_>>(), [Id(1)]);
+        // Session-only log: never written to disk at all.
+        let page = super::encode_page(&list, false, 200).unwrap();
+        let back = super::decode_page(&page, 0).unwrap();
+        assert_eq!(back.iter().map(|m| m.id).collect::<Vec<_>>(), [Id(1)]);
+        // A file from before the mark existed still reads.
+        let old = serde_json::to_vec(&list).unwrap();
+        assert_eq!(super::decode_page(&old, 0).unwrap().len(), 2);
+    }
 
     #[test]
     fn folders_are_removed_whole() {

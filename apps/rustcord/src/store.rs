@@ -41,7 +41,11 @@ fn merge_page(list: Vec<Message>, mut page: Vec<Message>) -> Vec<Message> {
         match (old.peek(), new.peek()) {
             (Some(a), Some(b)) if a.id < b.id => out.extend(old.next()),
             (Some(a), Some(b)) if a.id == b.id => {
-                let meta = old.next().map(|m| m.meta).unwrap_or_default();
+                let mut meta = old.next().map(|m| m.meta).unwrap_or_default();
+                // The page is Discord's copy: a message it still has is
+                // not deleted, whatever MessageLogger kept locally.
+                meta.deleted = false;
+                meta.deleted_at = 0;
                 out.extend(new.next().map(|mut m| {
                     m.meta = meta;
                     m
@@ -3345,11 +3349,30 @@ impl Store {
                 let sent = cm.list.iter().filter(|m| !(m.meta.pending || m.meta.failed));
                 let n = sent.clone().count();
                 cm.present = sent.skip(n.saturating_sub(PAGE)).cloned().collect();
+                // MessageLogger-kept messages older than that page ride
+                // along too, or the jump would lose them for good.
+                for m in cm.list.iter().filter(|m| keep_message(m)) {
+                    if !cm.present.iter().any(|x| x.id == m.id) {
+                        cm.present.push(m.clone());
+                    }
+                }
+                cm.present.sort_unstable_by_key(|m| m.id);
             }
             if !newer {
-                cm.present.clear();
+                cm.present.retain(keep_message);
             }
-            cm.list.retain(|m| m.meta.pending || m.meta.failed);
+            // Unsent messages stay, and so do MessageLogger-kept ones the
+            // page covers; kept ones outside it wait in `present` (they
+            // would otherwise leave a gap, or be lost for good).
+            let (lo, hi) = (msgs.last().map(|m| m.id), msgs.first().map(|m| m.id));
+            let in_page = |m: &Message| lo.is_some_and(|lo| m.id >= lo) && hi.is_some_and(|hi| m.id <= hi);
+            for m in cm.list.iter().filter(|m| keep_message(m) && !in_page(m)) {
+                if !cm.present.iter().any(|x| x.id == m.id) {
+                    cm.present.push(m.clone());
+                }
+            }
+            cm.present.sort_unstable_by_key(|m| m.id);
+            cm.list.retain(|m| m.meta.pending || m.meta.failed || (keep_message(m) && in_page(m)));
             cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
             cm.has_more = older;
             cm.newer = newer;
@@ -3379,7 +3402,12 @@ impl Store {
         // (Not once a page came back empty: the newest may have been deleted.)
         cm.newer = !empty && if full { last.is_none() || behind } else { behind };
         if !cm.newer {
-            cm.present.clear();
+            // Back at the present: MessageLogger-kept messages the jump
+            // left aside come back with it.
+            let kept: Vec<Message> = std::mem::take(&mut cm.present).into_iter().filter(keep_message).collect();
+            if !kept.is_empty() {
+                cm.list = merge_page(std::mem::take(&mut cm.list), kept);
+            }
         }
     }
 
@@ -3389,7 +3417,7 @@ impl Store {
     pub fn back_to_present(&mut self, channel: Id) -> bool {
         let Some(cm) = self.messages.get_mut(&channel).filter(|cm| cm.newer) else { return true };
         cm.newer = false;
-        cm.list.retain(|m| m.meta.pending || m.meta.failed);
+        cm.list.retain(keep_message);
         let present = std::mem::take(&mut cm.present);
         cm.has_more = true;
         if present.is_empty() {
@@ -3423,7 +3451,9 @@ impl Store {
         // The disk-cached page is replaced by the real one (it may have
         // messages deleted since).
         if before.is_none() && cm.from_cache {
-            cm.list.retain(|m| m.meta.pending || m.meta.failed);
+            // The cached page goes, but what only RustCord holds (unsent,
+            // MessageLogger-kept) stays for the fresh page to merge with.
+            cm.list.retain(keep_message);
             cm.from_cache = false;
             cm.loaded = false;
         }
@@ -3435,6 +3465,14 @@ impl Store {
         cm.stale = false;
         cm.error = None;
         cm.list = merge_page(std::mem::take(&mut cm.list), msgs);
+        if before.is_none() {
+            // MessageLogger-kept messages a jump left aside come back with
+            // the newest page; Discord's copy wins where it has the message.
+            let kept: Vec<Message> = std::mem::take(&mut cm.present).into_iter().filter(keep_message).collect();
+            if !kept.is_empty() {
+                cm.list = merge_page(std::mem::take(&mut cm.list), kept);
+            }
+        }
     }
 
     /// Name colour from the highest coloured role, like Discord.
@@ -4632,7 +4670,37 @@ mod tests {
         fresh[1].content = "edited".into();
         let list = merge_page(list, fresh);
         assert_eq!(list.iter().map(|m| m.id.0).collect::<Vec<_>>(), [6, 7, 8, 9, 10, 11, 12, 13]);
-        assert!(list[4].meta.deleted && list[4].content == "edited");
+        assert!(!list[4].meta.deleted && list[4].content == "edited", "Discord still has it: not deleted");
+    }
+
+    #[test]
+    fn deleted_messages_survive_reloads_and_jumps() {
+        let ch = Id(9);
+        let mut store = Store::default();
+        store.channels.insert(ch, Channel { id: ch, last_message_id: Some(Id(1000)), ..Default::default() });
+        store.add_history(ch, None, rpage(951..=1000));
+        store.message_mut(ch, Id(990)).unwrap().meta.deleted = true;
+        // A refetch of the newest page (Discord no longer has 990).
+        let fresh: Vec<Message> = rpage(951..=1000).into_iter().filter(|m| m.id != Id(990)).collect();
+        store.add_history(ch, None, fresh);
+        let cm = &store.messages[&ch];
+        assert_eq!(cm.list.iter().filter(|m| m.id == Id(990)).count(), 1, "kept once, not duplicated");
+        assert!(cm.list.iter().find(|m| m.id == Id(990)).unwrap().meta.deleted);
+        // The disk-cached page replaced by the fresh one.
+        store.messages.get_mut(&ch).unwrap().from_cache = true;
+        let fresh: Vec<Message> = rpage(951..=1000).into_iter().filter(|m| m.id != Id(990)).collect();
+        store.add_history(ch, None, fresh);
+        assert!(store.messages[&ch].list.iter().any(|m| m.id == Id(990) && m.meta.deleted), "kept through the cache swap");
+        // A jump far back, then Jump To Present.
+        store.add_page(ch, Page::Around(Id(500)), rpage(485..=514));
+        assert!(!store.messages[&ch].list.iter().any(|m| m.id == Id(990)), "not shown out of place in old history");
+        assert!(store.back_to_present(ch));
+        let cm = &store.messages[&ch];
+        assert_eq!(cm.list.iter().filter(|m| m.id == Id(990)).count(), 1);
+        assert!(cm.list.iter().find(|m| m.id == Id(990)).unwrap().meta.deleted, "back with the present");
+        // Another channel never sees it.
+        store.add_history(Id(10), None, rpage(1..=10));
+        assert!(!store.messages[&Id(10)].list.iter().any(|m| m.id == Id(990)));
     }
 
     /// Newest first, as Discord sends a page.

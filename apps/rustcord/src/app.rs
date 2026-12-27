@@ -2365,7 +2365,8 @@ impl RustCord {
                     // went back to).
                     if let (false, Some(account)) = (self.demo, self.account) {
                         if let Some(cm) = self.store.messages.get(&channel).filter(|cm| !cm.loading && !cm.newer) {
-                            crate::cache::save_messages(account, channel, &cm.list);
+                            let keep_deleted = self.message_logger_keeps_deleted();
+                            crate::cache::save_messages(account, channel, &cm.list, keep_deleted);
                         }
                     }
                 }
@@ -4686,6 +4687,26 @@ impl RustCord {
         }
     }
 
+    /// MessageLogger keeps its log past closing, so deleted messages may
+    /// be cached on disk (marked) with the channel's page.
+    fn message_logger_keeps_deleted(&self) -> bool {
+        self.rencord
+            .enabled("MessageLogger")
+            .is_some_and(|e| rencord::plugins::message_logger::persistent(&e.settings))
+    }
+
+    /// Cached deleted messages kept before this (Unix seconds) are past
+    /// MessageLogger's retention and stay off screen.
+    fn message_logger_deleted_before(&self) -> u64 {
+        match self.rencord.enabled("MessageLogger") {
+            Some(e) if rencord::plugins::message_logger::persistent(&e.settings) => {
+                rencord::plugins::message_logger::retention_cutoff(&e.settings)
+            }
+            // Not kept past closing: nothing deleted comes back from disk.
+            _ => u64::MAX,
+        }
+    }
+
     /// Request history for a channel if it's not loaded (or stale).
     pub fn ensure_loaded(&mut self, channel: Id) {
         // Hidden channel (ShowHiddenChannels port): nothing to fetch, and
@@ -4709,7 +4730,8 @@ impl RustCord {
             cm.loading = true;
             if !cm.loaded && cm.list.is_empty() && !self.demo {
                 if let Some(account) = self.account {
-                    self.backend.send(Command::LoadCachedMessages { account, channel });
+                    let deleted_before = self.message_logger_deleted_before();
+                    self.backend.send(Command::LoadCachedMessages { account, channel, deleted_before });
                 }
             }
             self.backend.send(Command::FetchMessages { channel, page: Page::Latest });

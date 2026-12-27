@@ -34,6 +34,12 @@ fn cutoff(settings: &crate::PluginSettings) -> u64 {
     now().saturating_sub(days * 86400)
 }
 
+/// Deleted entries older than this (Unix seconds) are past the retention
+/// the user chose; 0 keeps them for as long as they are held.
+pub fn retention_cutoff(settings: &crate::PluginSettings) -> u64 {
+    cutoff(settings)
+}
+
 pub fn persistent(settings: &crate::PluginSettings) -> bool {
     matches!(settings.text("retention").as_str(), "1" | "7" | "30" | "forever")
 }
@@ -149,6 +155,7 @@ impl Plugin for MessageLogger {
         }
         if !msg.meta.deleted { self.record(cx, msg, true); }
         msg.meta.deleted = true;
+        msg.meta.deleted_at = now();
         msg.meta.deleted_style = if cx.settings.text("deleteStyle") == "overlay" {
             DeletedStyle::Overlay
         } else {

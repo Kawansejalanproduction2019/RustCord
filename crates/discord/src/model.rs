@@ -1739,6 +1739,9 @@ pub struct PastEdit {
 pub struct LocalMeta {
     pub deleted: bool,
     pub deleted_style: DeletedStyle,
+    /// When MessageLogger kept it (Unix seconds; 0 when unknown), so a
+    /// cached copy can honour the log's retention.
+    pub deleted_at: u64,
     pub edit_history: Vec<PastEdit>,
     pub edits_inline: bool,
     /// Optimistically inserted, waiting for the gateway echo.

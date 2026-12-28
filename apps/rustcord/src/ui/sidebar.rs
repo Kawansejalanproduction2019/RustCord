@@ -2607,6 +2607,12 @@ impl RustCord {
                     let typing = if channel_kind::is_voice(*kind) { None } else { self.typing_indicator(*id, selected, muted) };
                     // Rencord's BetterNsfwTag: a badge after an age-restricted channel's name.
                     let nsfw_tag = ch.is_some_and(|c| c.nsfw) && self.rencord.enabled("BetterNsfwTag").is_some();
+                    // Discord's green channel timer at the right of a voice
+                    // channel's name: longest-connected participant.
+                    let channel_timer = if channel_kind::is_voice(*kind) {
+                        self.store.voice_channel_elapsed_secs(*id).map(|secs| rencord::plugins::ui_plugins::call_time(secs, false))
+                    } else { None };
+                    let timer_w = channel_timer.as_ref().map_or(0.0, |t| t.len() as f32 * 7.0 + 8.0);
                     // (Where you already are, you may stay: a moderator can
                     // move you into a channel you couldn't join.)
                     let no_entry = channel_kind::is_voice(*kind)
@@ -2621,7 +2627,7 @@ impl RustCord {
                         can_edit: !no_entry && (can_manage || ch.is_some_and(|c| self.channel_has_integrations(c))),
                         can_chat: channel_kind::is_voice(*kind) && !no_entry && ch.is_some_and(|c| !self.store.is_hidden(c)),
                         users,
-                        marks_w: if nsfw_tag { NSFW_TAG_W } else { 0.0 } + if typing.is_some() { TYPING_DOTS_W } else { 0.0 },
+                        marks_w: if nsfw_tag { NSFW_TAG_W } else { 0.0 } + if typing.is_some() { TYPING_DOTS_W } else { 0.0 } + timer_w,
                         live: ch.is_some_and(|c| self.store.voice_is_live(c)),
                     };
                     let mut out = channel_row_ex(ui, row_id, t, selected, unread, muted, mentions, glyph, name, ex);
@@ -2665,6 +2671,11 @@ impl RustCord {
                         ui.painter().rect_filled(tag, 4.0, t.danger.gamma_multiply(0.2));
                         ui.painter().text(tag.center(), Align2::CENTER_CENTER, "NSFW", bold_font(9.5), t.danger);
                         marks.min.x += NSFW_TAG_W;
+                    }
+                    if let Some(timer) = &channel_timer {
+                        ui.painter().text(pos2(marks.left() + 4.0, marks.center().y), Align2::LEFT_CENTER, timer, crate::style::medium(12.0), crate::voice_call::VOICE_GREEN);
+                        marks.min.x += timer_w;
+                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                     }
                     if let Some((tip, ends)) = typing {
                         let c = marks.center();

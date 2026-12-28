@@ -138,8 +138,9 @@ const EPSILON: f32 = 0.02;
 const POLL_TICKS: u32 = 25;
 
 /// Ducks other applications while the call talks. Owns the backend and the restore
-/// ledger; dropping it restores. Not `Send` on Windows (COM apartment), so it lives
-/// on the thread that ticks it.
+/// ledger; dropping it restores. Not `Send` on Windows (COM apartment), so the
+/// transport talks to it through [`DuckerThread`] instead of holding it across
+/// an `await` in the call future.
 pub(crate) struct Ducker<B: SessionVolumes> {
     backend: B,
     own_pid: u32,
@@ -502,6 +503,75 @@ impl Drop for WindowsSessions {
             // SAFETY: balances this object's CoInitializeEx, after its interfaces
             // are released above.
             unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
+/// The ducker on its own thread: the COM apartment, the cached WASAPI
+/// interfaces and the restore ledger never leave that thread, so the call
+/// future only holds a channel sender and stays `Send`. Dropping the handle
+/// asks the thread to stop, which restores every lowered volume, and joins
+/// it, so restore still happens before the call teardown returns.
+#[cfg(target_os = "windows")]
+pub(crate) struct DuckerThread {
+    commands: std::sync::mpsc::SyncSender<DuckerCommand>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+enum DuckerCommand {
+    Config(Config),
+    Tick { others_talking: bool, self_talking: bool },
+    Stop,
+}
+
+#[cfg(target_os = "windows")]
+impl DuckerThread {
+    pub(crate) fn new() -> Self {
+        // Bounded: ticks arrive every 20 ms and a slow WASAPI poll must not
+        // queue them up; a dropped tick is covered by the next one.
+        let (commands, inbox) = std::sync::mpsc::sync_channel::<DuckerCommand>(2);
+        let thread = std::thread::Builder::new()
+            .name("rustcord-attenuation".to_string())
+            .spawn(move || {
+                let Ok(sessions) = WindowsSessions::new() else {
+                    return;
+                };
+                let mut ducker = Ducker::new(sessions, std::process::id(), Config::default());
+                while let Ok(command) = inbox.recv() {
+                    match command {
+                        DuckerCommand::Config(config) => {
+                            let _ = ducker.set_config(config);
+                        }
+                        DuckerCommand::Tick { others_talking, self_talking } => {
+                            let _ = ducker.tick(others_talking, self_talking);
+                        }
+                        DuckerCommand::Stop => break,
+                    }
+                }
+                // Explicit stop (and the drop after it) restores everything.
+                let _ = ducker.stop();
+            })
+            .ok();
+        Self { commands, thread }
+    }
+
+    pub(crate) fn set_config(&self, config: Config) {
+        // Rare and must not be lost behind queued ticks: block briefly.
+        let _ = self.commands.send(DuckerCommand::Config(config));
+    }
+
+    pub(crate) fn tick(&self, others_talking: bool, self_talking: bool) {
+        let _ = self.commands.try_send(DuckerCommand::Tick { others_talking, self_talking });
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for DuckerThread {
+    fn drop(&mut self) {
+        let _ = self.commands.send(DuckerCommand::Stop);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }

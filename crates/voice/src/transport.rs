@@ -871,7 +871,7 @@ pub(crate) async fn run(
     // Discord Attenuation (Windows): other applications lowered while people
     // talk, restored exactly when the call ends (Drop) or the toggle goes off.
     #[cfg(target_os = "windows")]
-    let mut ducker = crate::attenuation::WindowsSessions::new().ok().map(|s| crate::attenuation::Ducker::new(s, std::process::id(), crate::attenuation::Config::default()));
+    let ducker = crate::attenuation::DuckerThread::new();
     #[cfg(target_os = "windows")]
     let mut ducker_config = crate::attenuation::Config::default();
     let tls = tls_connector()?;
@@ -1384,13 +1384,11 @@ pub(crate) async fn run(
                     #[cfg(target_os = "windows")]
                     {
                         let config = crate::settings::app_attenuation();
-                        if let Some(ducker) = &mut ducker {
-                            if config != ducker_config {
-                                ducker_config = config;
-                                let _ = ducker.set_config(config);
-                            }
-                            let _ = ducker.tick(talking, local_activity > 0);
+                        if config != ducker_config {
+                            ducker_config = config;
+                            ducker.set_config(config);
                         }
+                        ducker.tick(talking, local_activity > 0);
                     }
                     if let Some(frame) = streams.mix(frame, true, stalled, talking) {
                         // A full playback queue drops this frame rather than stalling the clock.

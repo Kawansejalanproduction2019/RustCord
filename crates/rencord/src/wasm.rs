@@ -28,7 +28,15 @@ const MODULE: usize = 1024 * 1024;
 const MEMORY: usize = 16 * 1024 * 1024;
 const BUDGET: usize = 64 * 1024 * 1024;
 const TEXT: usize = 16 * 1024;
-const FUEL: u64 = 100_000;
+/// Per call. 100,000 was too small for the API's own example: the
+/// bundled Voice Tags plugin burned 95,000 fuel on a 355-byte synthetic
+/// request and ran out on a realistic 498-byte one (long snowflakes, a
+/// real badge URL), so it disabled itself in a real voice list. 400,000
+/// leaves that request several times over; a guest burning all of it
+/// costs about a millisecond (measured: 10M fuel of tight loop in
+/// 33 ms), so even a roomful of participants stays a small slice of a
+/// core, and answers are cached between elapsed-second changes.
+const FUEL: u64 = 400_000;
 /// Decoration answers are cached by exact request, so a voice row redrawn
 /// every frame only re-asks the guest when something in the request changed
 /// (the elapsed second included, which makes labels tick once a second).
@@ -614,6 +622,9 @@ pub struct Entry {
     pub hash: Option<String>,
     pub pending: bool,
     pub failed: bool,
+    /// Why the last enable or call failed, in plain words for the
+    /// plugin page; `None` until something has.
+    last_error: Option<&'static str>,
     pub used: crate::Used,
     guest: Option<Box<Guest>>,
 }
@@ -627,6 +638,11 @@ impl Entry {
 
     pub fn enabled(&self) -> bool {
         self.guest.is_some()
+    }
+
+    /// Why the last enable or call failed, if one has.
+    pub fn last_error(&self) -> Option<&'static str> {
+        self.last_error
     }
 
     /// The name the manifest gives the plugin (its id, for version 1).
@@ -693,6 +709,7 @@ fn bundled_entry() -> Option<Entry> {
         hash: None,
         pending: false,
         failed: false,
+        last_error: None,
         used: crate::Used::default(),
         guest: None,
     })
@@ -733,6 +750,7 @@ impl External {
                             hash: None,
                             pending: false,
                             failed: false,
+                            last_error: None,
                             used: crate::Used::default(),
                             guest: None,
                         });
@@ -792,13 +810,19 @@ impl External {
         } else {
             manifest(&e.folder)
         };
-        if self.active >= BUDGET / MEMORY || declared_now.as_ref() != Some(&e.declared) {
+        if self.active >= BUDGET / MEMORY {
+            e.last_error = Some("too many plugins are already running");
+            return;
+        }
+        if declared_now.as_ref() != Some(&e.declared) {
+            e.last_error = Some("its manifest changed since it was listed");
             return;
         }
         let bytes = if e.bundled {
             BUNDLED_WASM.to_vec()
         } else {
             let Some(bytes) = read(&e.folder, "plugin.wasm", MODULE) else {
+                e.last_error = Some("its plugin.wasm could not be read");
                 return;
             };
             bytes
@@ -811,6 +835,7 @@ impl External {
         } else if same {
             let permissions = e.declared.permissions.clone();
             let Ok(Some(guest)) = catch_unwind(|| Guest::new(&bytes, &permissions)) else {
+                e.last_error = Some("it could not start");
                 return;
             };
             e.guest = Some(Box::new(guest));
@@ -818,9 +843,11 @@ impl External {
             let id = e.id.clone();
             self.cache.retain(|(plugin, _), _| plugin != &id);
         } else {
+            e.last_error = Some("it changed since its fingerprint was shown");
             return;
         }
         e.failed = false;
+        e.last_error = None;
     }
 
     /// Change one declared setting. Values that do not fit are refused.
@@ -872,10 +899,11 @@ impl External {
     }
 
     /// One guest failed: count it, and disable the plugin at three.
-    fn note_failure(&mut self, index: usize, panic: bool) {
+    fn note_failure(&mut self, index: usize, panic: bool, reason: &'static str) {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
+        entry.last_error = Some(reason);
         let Some(guest) = &mut entry.guest else {
             return;
         };
@@ -909,9 +937,9 @@ impl External {
                 result
             };
             match outcome {
-                Ok(Some(())) => {}
-                Ok(None) => self.note_failure(index, false),
-                Err(_) => self.note_failure(index, true),
+                Ok(Ok(())) => {}
+                Ok(Err(reason)) => self.note_failure(index, false, reason),
+                Err(_) => self.note_failure(index, true, "it crashed"),
             }
         }
     }
@@ -930,7 +958,7 @@ impl External {
         }
         let mut answer: Option<VoiceDecoration> = None;
         for index in 0..self.entries.len() {
-            let (id, json) = {
+            let (id, json, bundled) = {
                 let entry = &self.entries[index];
                 if !entry
                     .guest
@@ -942,6 +970,7 @@ impl External {
                 (
                     entry.id.clone(),
                     voice_request_json(request, &entry.values, &entry.declared.settings),
+                    entry.bundled,
                 )
             };
             if json.len() > TEXT {
@@ -958,15 +987,17 @@ impl External {
                         let began = std::time::Instant::now();
                         let result = catch_unwind(AssertUnwindSafe(|| {
                             guest.call_json(hook, &key.1).and_then(|text| match text {
-                                None => Some(None),
-                                Some(text) => parse_decoration(&text).map(Some),
+                                None => Ok(None),
+                                Some(text) => parse_decoration(&text)
+                                    .map(Some)
+                                    .ok_or("it gave an invalid answer"),
                             })
                         }));
                         entry.used.since(began);
                         result
                     };
                     match outcome {
-                        Ok(Some(opinion)) => {
+                        Ok(Ok(opinion)) => {
                             if self.cache.len() >= CACHE {
                                 self.cache.clear();
                             }
@@ -974,13 +1005,35 @@ impl External {
                             opinion
                         }
                         // A trap, fuel exhaustion or a malformed answer:
-                        // core behaviour, and one strike towards disabling.
-                        Ok(None) => {
-                            self.note_failure(index, false);
+                        // core behaviour for this participant. A foreign
+                        // plugin takes a strike towards disabling; the
+                        // bundled one must not die because one participant
+                        // or tag is odd, so it degrades per participant,
+                        // remembers the failure for this exact request
+                        // (no retry every frame), and says why on its
+                        // page instead.
+                        Ok(Err(reason)) => {
+                            if bundled {
+                                self.entries[index].last_error = Some(reason);
+                                if self.cache.len() >= CACHE {
+                                    self.cache.clear();
+                                }
+                                self.cache.insert(key, None);
+                            } else {
+                                self.note_failure(index, false, reason);
+                            }
                             continue;
                         }
                         Err(_) => {
-                            self.note_failure(index, true);
+                            if bundled {
+                                self.entries[index].last_error = Some("it crashed");
+                                if self.cache.len() >= CACHE {
+                                    self.cache.clear();
+                                }
+                                self.cache.insert(key, None);
+                            } else {
+                                self.note_failure(index, true, "it crashed");
+                            }
                             continue;
                         }
                     }
@@ -1148,43 +1201,64 @@ impl Guest {
         })
     }
 
-    /// Write `input` at offset 0 and run `hook`. The outer `None` is a
-    /// failure (trap, fuel, bad result); `Some(None)` is the guest's
-    /// "no opinion"; `Some(Some(text))` is its answer.
-    fn call(&mut self, hook: Hook, input: &[u8]) -> Option<Option<String>> {
+    /// Write `input` at offset 0 and run `hook`. `Err` is a failure
+    /// (trap, fuel, bad result) with its plain-words reason; `Ok(None)`
+    /// is the guest's "no opinion"; `Ok(Some(text))` is its answer.
+    fn call(&mut self, hook: Hook, input: &[u8]) -> Result<Option<String>, &'static str> {
         if input.len() > TEXT {
-            return None;
+            return Err("the request was too large");
         }
-        self.store.set_fuel(FUEL).ok()?;
-        self.memory.write(&mut self.store, 0, input).ok()?;
-        let packed = hook.call(&mut self.store, input.len() as i32).ok()? as u64;
+        self.store
+            .set_fuel(FUEL)
+            .map_err(|_| "it could not start")?;
+        self.memory
+            .write(&mut self.store, 0, input)
+            .map_err(|_| "it ran out of memory")?;
+        let packed = hook
+            .call(&mut self.store, input.len() as i32)
+            .map_err(|e| {
+                if e.to_string().contains("fuel") {
+                    "it ran out of fuel"
+                } else {
+                    "it trapped"
+                }
+            })? as u64;
         if packed == 0 {
-            return Some(None);
+            return Ok(None);
         }
         let start = (packed >> 32) as usize;
         let len = packed as u32 as usize;
         if len == 0 || len > TEXT {
-            return None;
+            return Err("it gave an invalid answer");
         }
         let bytes = self
             .memory
             .data(&self.store)
-            .get(start..start.checked_add(len)?)?;
-        Some(Some(std::str::from_utf8(bytes).ok()?.to_string()))
+            .get(start..start.checked_add(len).ok_or("it gave an invalid answer")?)
+            .ok_or("it gave an invalid answer")?;
+        Ok(Some(
+            std::str::from_utf8(bytes)
+                .map_err(|_| "it gave an invalid answer")?
+                .to_string(),
+        ))
     }
 
-    fn call_text(&mut self, hook: Hook, text: &mut String) -> Option<()> {
+    fn call_text(&mut self, hook: Hook, text: &mut String) -> Result<(), &'static str> {
         let Some(value) = self.call(hook, text.as_bytes())? else {
-            return Some(());
+            return Ok(());
         };
         if value.trim().is_empty() || value.encode_utf16().count() > 2000 {
-            return None;
+            return Err("it gave an invalid answer");
         }
         *text = value;
-        Some(())
+        Ok(())
     }
 
-    fn call_json(&mut self, hook: Hook, request: &str) -> Option<Option<String>> {
+    fn call_json(
+        &mut self,
+        hook: Hook,
+        request: &str,
+    ) -> Result<Option<String>, &'static str> {
         self.call(hook, request.as_bytes())
     }
 }

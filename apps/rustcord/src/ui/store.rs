@@ -90,6 +90,8 @@ fn loading_or_error<T>(ui: &mut Ui, t: &Theme, state: &Option<Result<T, String>>
 enum StoreAction {
     Open(String),
     Enroll(discord::Id, Option<String>),
+    /// Claim a finished quest's reward here, on the person's click.
+    Claim(discord::Id, Option<String>),
     Page(StorePage),
     ClaimedTab(bool),
     Retry(StorePage),
@@ -102,6 +104,7 @@ impl RustCord {
         match action {
             Some(StoreAction::Open(url)) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
             Some(StoreAction::Enroll(quest, sealed)) => self.backend.send(Command::EnrollQuest { quest, sealed }),
+            Some(StoreAction::Claim(quest, sealed)) => self.backend.send(Command::ClaimQuest { quest, sealed }),
             Some(StoreAction::Watch(id)) => self.watch_quest(id),
             Some(StoreAction::Page(p)) => self.open_store_page(p),
             Some(StoreAction::ClaimedTab(on)) => self.quests_claimed_tab = on,
@@ -786,7 +789,7 @@ fn quest_tile(ui: &mut Ui, t: &Theme, q: &Quest, w: f32, nitro: bool, now: chron
     };
     let b = Button::new(look, label).show_at(ui, t, right, egui::Id::new(("quest_main", q.id.0)));
     let b = match label {
-        "Claim Reward" => b.on_hover_text(crate::i18n::tr("Claiming opens on discord.com")),
+        "Claim Reward" => b.on_hover_text(crate::i18n::tr("Claims the reward into your account")),
         "Watch Video" if !q.enrolled() => b.on_hover_text(crate::i18n::tr("Accepts the quest and plays the video here")),
         "Quest Accepted" => b.on_hover_text(crate::i18n::tr("Progress counts while you play with Discord's desktop app running")),
         _ => b,
@@ -795,7 +798,7 @@ fn quest_tile(ui: &mut Ui, t: &Theme, q: &Quest, w: f32, nitro: bool, now: chron
         action = match label {
             "Accept Quest" => Some(StoreAction::Enroll(q.id, q.traffic_metadata_sealed.clone())),
             "Watch Video" => Some(StoreAction::Watch(q.id)),
-            "Claim Reward" => Some(StoreAction::Open(quest_page)),
+            "Claim Reward" => Some(StoreAction::Claim(q.id, q.traffic_metadata_sealed.clone())),
             _ => None,
         };
     }

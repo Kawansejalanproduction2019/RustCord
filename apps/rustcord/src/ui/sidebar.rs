@@ -2864,21 +2864,93 @@ impl RustCord {
                                 after_name = drawn.right();
                             }
                             // The worn server tag, as in chat and the member
-                            // list, then how long they have been seen in this
-                            // channel. Each only where it fits before the marks.
-                            if let Some((tag, badge)) = user.as_ref().and_then(|u| u.server_tag()) {
-                                let w = super::tag_chip_width(&p, &tag, badge.is_some());
-                                if after_name + 4.0 + w <= right {
-                                    super::paint_tag_chip(ui, &p, after_name + 4.0, r.center().y, &tag, badge.as_deref(), &t);
+                            // list, then how long they have been in this
+                            // channel where their join is known (observed
+                            // live, or restored and snapshot-confirmed;
+                            // no timer otherwise). Each only
+                            // where it fits before the marks.
+                            // An external plugin with the decorate.voice
+                            // permission may add its own chips and label here;
+                            // with none enabled, or when one fails, the core
+                            // chip and label below are exactly what shows. A
+                            // plugin chip repeating the worn tag stands in for
+                            // the core chip, so it is never drawn twice, and
+                            // only an explicit plugin label (or its explicit
+                            // absence) replaces the core elapsed label.
+                            let elapsed = self.store.voice_elapsed_secs(*id, uid);
+                            let decoration = self.rencord.external.decorate_voice_participant(&rencord::wasm::VoiceParticipantRequest {
+                                channel_id: id.0.to_string(),
+                                guild_id: Some(gid.0.to_string()),
+                                user_id: uid.0.to_string(),
+                                username: user.as_ref().map_or_else(String::new, |u| u.username.clone()),
+                                global_name: user.as_ref().and_then(|u| u.global_name.clone()),
+                                bot: user.as_ref().is_some_and(|u| u.bot),
+                                server_tag: user.as_ref().and_then(|u| {
+                                    u.server_tag().map(|(tag, badge)| rencord::wasm::ServerTagInfo {
+                                        tag,
+                                        badge,
+                                        guild_id: u.server_tag_guild().map(|g| g.0.to_string()),
+                                    })
+                                }),
+                                muted: flags.muted,
+                                deafened: flags.deafened,
+                                streaming: flags.streaming,
+                                video: flags.video,
+                                elapsed_secs: elapsed,
+                                is_me: Some(uid) == self.store.me_id(),
+                            });
+                            let core_tag = user.as_ref().and_then(|u| u.server_tag());
+                            let reproduced = core_tag.as_ref().is_some_and(|(tag, _)| {
+                                decoration.as_ref().is_some_and(|d| d.chips.iter().any(|chip| &chip.text == tag))
+                            });
+                            if let Some((tag, badge)) = &core_tag {
+                                if !reproduced {
+                                    let w = super::tag_chip_width(&p, tag, badge.is_some());
+                                    if after_name + 4.0 + w <= right {
+                                        super::paint_tag_chip(ui, &p, after_name + 4.0, r.center().y, tag, badge.as_deref(), &t);
+                                        after_name += 4.0 + w;
+                                    }
+                                }
+                            }
+                            if let Some(decoration) = &decoration {
+                                for (chip_index, chip) in decoration.chips.iter().enumerate() {
+                                    let w = super::tag_chip_width(&p, &chip.text, chip.badge.is_some());
+                                    if after_name + 4.0 + w > right {
+                                        continue;
+                                    }
+                                    let fill = match chip.tone {
+                                        rencord::wasm::Tone::Neutral => overlay(0.16),
+                                        rencord::wasm::Tone::Accent => t.accent.gamma_multiply(0.28),
+                                        rencord::wasm::Tone::Danger => t.danger.gamma_multiply(0.28),
+                                    };
+                                    let left = after_name + 4.0;
+                                    super::paint_decoration_chip(ui, &p, left, r.center().y, &chip.text, chip.badge.as_deref(), fill, t.header_primary);
+                                    if let Some(tooltip) = &chip.tooltip {
+                                        let chip_rect = Rect::from_min_size(pos2(left, r.center().y - 9.0), vec2(w, 18.0));
+                                        ui.interact(chip_rect, egui::Id::new(("voice_chip", id.0, uid.0, chip_index)), Sense::hover()).on_hover_text(tooltip);
+                                    }
                                     after_name += 4.0 + w;
                                 }
                             }
-                            if let Some(secs) = self.store.voice_elapsed_secs(*id, uid) {
-                                let label = rencord::plugins::ui_plugins::call_time(secs, false);
-                                let w = p.layout_no_wrap(label.clone(), FontId::monospace(11.0), t.text_muted).size().x;
+                            let (label, label_colour) = match decoration.as_ref().map(|d| &d.label) {
+                                Some(rencord::wasm::LabelDecision::Text(text, tone)) => (
+                                    Some(text.clone()),
+                                    match tone {
+                                        rencord::wasm::Tone::Neutral => t.text_muted,
+                                        rencord::wasm::Tone::Accent => t.accent,
+                                        rencord::wasm::Tone::Danger => t.danger,
+                                    },
+                                ),
+                                Some(rencord::wasm::LabelDecision::Hidden) => (None, t.text_muted),
+                                _ => (elapsed.map(|secs| rencord::plugins::ui_plugins::call_time(secs, false)), t.text_muted),
+                            };
+                            if let Some(label) = label {
+                                let w = p.layout_no_wrap(label.clone(), FontId::monospace(11.0), label_colour).size().x;
                                 if after_name + 6.0 + w <= right {
-                                    p.text(pos2(after_name + 6.0, r.center().y), Align2::LEFT_CENTER, label, FontId::monospace(11.0), t.text_muted);
-                                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                                    p.text(pos2(after_name + 6.0, r.center().y), Align2::LEFT_CENTER, label, FontId::monospace(11.0), label_colour);
+                                    if elapsed.is_some() {
+                                        ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                                    }
                                 }
                             }
                             if flags.streaming && vresp.contains_pointer() && self.member_drag.is_none() && self.profile.is_none() {

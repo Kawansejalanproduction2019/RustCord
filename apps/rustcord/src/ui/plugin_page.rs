@@ -77,7 +77,7 @@ impl RustCord {
         // (The plugins from files are counted on the front page: look for them.)
         if !self.rencord.external.scanned {
             if let Some(dir) = crate::paths::config_dir() {
-                self.rencord.external.reload(&dir.join("plugins"));
+                self.rencord.reload_external(&dir.join("plugins"));
             }
         }
         // The search box and filter, then the suggestions under the box.
@@ -129,7 +129,7 @@ impl RustCord {
                                 tiles(ui, t, &self.plugin_search, entries, &found, &words, false, &mut asked);
                             }
                         }
-                        Section::External => external_plugins(ui, t, &mut self.rencord.external),
+                        Section::External => external_plugins(ui, t, &mut self.rencord),
                     }
                 }
             }
@@ -581,9 +581,10 @@ fn rpc_section(ui: &mut Ui, t: &Theme, i: usize, e: &Entry, words: &[String], as
     }
 }
 
-/// The plugins from files: each one's switch, and the warning to confirm
-/// before one runs.
-fn external_plugins(ui: &mut Ui, t: &Theme, plugins: &mut rencord::wasm::External) {
+/// The plugins from files: each one's name and description, the plain
+/// language list of what it may do beside its SHA-256 before it can run,
+/// and its declared settings, rendered by the host like a built-in's.
+fn external_plugins(ui: &mut Ui, t: &Theme, rencord: &mut rencord::Rencord) {
     let mut scan = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -597,50 +598,145 @@ fn external_plugins(ui: &mut Ui, t: &Theme, plugins: &mut rencord::wasm::Externa
     });
     if scan {
         if let Some(dir) = crate::paths::config_dir() {
-            plugins.reload(&dir.join("plugins"));
+            rencord.reload_external(&dir.join("plugins"));
         }
     }
     ui.add_space(8.0);
     // (A folder without both files isn't listed, so say what one holds.)
     note(ui, t, "A plugin is a folder with two files: manifest.json and plugin.wasm (a WebAssembly module).");
-    if plugins.entries().is_empty() {
+    if rencord.external.entries().is_empty() {
         note(ui, t, "Put a plugin's folder in RustCord's plugins folder, then press Reload.");
         return;
     }
-    for index in 0..plugins.entries().len() {
-        let entry = &plugins.entries()[index];
-        let mut enable = false;
-        let mut disable = false;
+    let mut enable = None;
+    let mut disable = None;
+    let mut changes: Vec<(usize, String, SettingValue)> = Vec::new();
+    for index in 0..rencord.external.entries().len() {
+        let entry = &rencord.external.entries()[index];
         ui.push_id(&entry.id, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&entry.id).color(t.text_normal));
+                ui.label(RichText::new(entry.name()).font(bold_font(14.0)).color(t.header_primary));
+                if entry.name() != entry.id {
+                    ui.label(RichText::new(&entry.id).size(12.0).color(t.text_muted));
+                }
                 if entry.enabled() {
-                    disable = Button::secondary("Disable").size(Size::Sm).show(ui, t).clicked();
-                } else if !entry.pending {
-                    enable = Button::secondary("Enable").size(Size::Sm).show(ui, t).clicked();
+                    if Button::secondary("Disable").size(Size::Sm).show(ui, t).clicked() {
+                        disable = Some(index);
+                    }
+                } else if !entry.pending && Button::secondary("Enable").size(Size::Sm).show(ui, t).clicked() {
+                    enable = Some(index);
                 }
                 if entry.failed {
                     ui.label(RichText::new(tr("Plugin disabled after an error.")).color(t.danger));
                 }
             });
+            if !entry.description().is_empty() {
+                ui.label(RichText::new(entry.description()).color(t.text_muted));
+            }
             if let Some(hash) = &entry.hash {
+                ui.label(RichText::new(tr("SHA-256")).size(12.0).color(t.text_muted));
                 ui.add(egui::Label::new(RichText::new(hash.as_str()).monospace().size(12.0).color(t.text_muted)).wrap().selectable(true));
+                // What confirming would allow, in plain language, beside the
+                // fingerprint it applies to.
+                ui.label(RichText::new(tr("This plugin can:")).color(t.header_secondary));
+                for warning in entry.warnings() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("-").color(t.danger));
+                        ui.label(RichText::new(tr(warning)).color(t.danger));
+                    });
+                }
+                ui.label(RichText::new(tr("Only enable plugins you trust.")).color(t.danger));
             }
             if entry.pending {
-                ui.label(RichText::new(tr("This plugin can read and change messages you send or edit, including private messages. Only enable plugins you trust.")).color(t.danger));
                 ui.horizontal_wrapped(|ui| {
-                    disable = Button::secondary("Cancel").size(Size::Sm).show(ui, t).clicked();
-                    enable = Button::critical("Confirm").size(Size::Sm).show(ui, t).clicked();
+                    if Button::secondary("Cancel").size(Size::Sm).show(ui, t).clicked() {
+                        disable = Some(index);
+                    }
+                    if Button::critical("Confirm").size(Size::Sm).show(ui, t).clicked() {
+                        enable = Some(index);
+                    }
                 });
             }
+            if !entry.settings().is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr("Settings")).font(bold_font(13.0)).color(t.header_secondary));
+                for setting in entry.settings() {
+                    if let Some(value) = external_setting_widget(ui, t, index, setting, entry.setting_value(setting)) {
+                        changes.push((index, setting.key.clone(), value));
+                    }
+                }
+            }
         });
-        if disable {
-            plugins.disable(index);
-        } else if enable {
-            plugins.enable(index);
-        }
-        ui.add_space(8.0);
+        ui.add_space(12.0);
     }
+    if let Some(index) = disable {
+        rencord.external.disable(index);
+    } else if let Some(index) = enable {
+        rencord.external.enable(index);
+    }
+    for (index, key, value) in changes {
+        rencord.set_external_setting(index, &key, value);
+    }
+}
+
+/// One declared setting of an external plugin, in the same shapes as a
+/// built-in plugin's settings. Returns the new value if it changed.
+fn external_setting_widget(ui: &mut Ui, t: &Theme, salt: usize, setting: &rencord::wasm::ExternalSetting, current: SettingValue) -> Option<SettingValue> {
+    use rencord::wasm::ExternalSettingKind as Kind;
+    let mut out = None;
+    match &setting.kind {
+        Kind::Bool { .. } => {
+            let mut on = matches!(current, SettingValue::Bool(true));
+            ui.horizontal(|ui| {
+                if toggle_switch(ui, &mut on, t).changed() {
+                    out = Some(SettingValue::Bool(on));
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(tr(&setting.label)).color(t.header_primary));
+            });
+        }
+        Kind::Text { .. } => {
+            ui.label(RichText::new(tr(&setting.label)).color(t.header_primary));
+            let mut text = match current {
+                SettingValue::Text(text) => text,
+                _ => String::new(),
+            };
+            if ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY)).changed() {
+                out = Some(SettingValue::Text(text));
+            }
+        }
+        Kind::Number { min, max, .. } => {
+            let mut number = match current {
+                SettingValue::Number(number) => number,
+                _ => *min,
+            };
+            if ui.add(egui::Slider::new(&mut number, *min..=*max).text(tr(&setting.label))).changed() {
+                out = Some(SettingValue::Number(number));
+            }
+        }
+        Kind::Select { options, .. } => {
+            let chosen = match &current {
+                SettingValue::Text(text) => text.clone(),
+                _ => String::new(),
+            };
+            let chosen_label = options.iter().find(|(value, _)| *value == chosen).map_or(chosen.as_str(), |(_, label)| label.as_str());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr(&setting.label)).color(t.header_primary));
+                crate::ui::select::Select::from_id_salt(("external_setting", salt, &setting.key)).width(220.0).selected_text(chosen_label).show_ui(ui, |ui| {
+                    for (value, label) in options {
+                        if crate::ui::select::option(ui, chosen == *value, label).clicked() {
+                            out = Some(SettingValue::Text(value.clone()));
+                        }
+                    }
+                });
+            });
+        }
+    }
+    if !setting.description.is_empty() {
+        ui.label(RichText::new(tr(&setting.description)).size(12.0).color(t.text_muted));
+    }
+    ui.add_space(6.0);
+    out
 }
 
 #[cfg(test)]

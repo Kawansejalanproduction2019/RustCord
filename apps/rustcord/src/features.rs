@@ -2100,6 +2100,38 @@ impl RustCord {
 
     /// Home → Nitro Home / Shop / Quests (loads its data the first time;
     /// Quests refresh every time, since progress moves).
+    /// QuestHelper's own checks: after login (or the moment the plugin is
+    /// switched on) and every half hour while it stays on, fetch the quest
+    /// list so a finished quest reminds without the Quests page being
+    /// opened. Nothing is fetched while the plugin is off, logged out or
+    /// offline; the schedule resets then, so the next login or switch-on
+    /// checks at once. Asked every frame; the frame heartbeat (at most a
+    /// few seconds) is what wakes it, no thread of its own.
+    pub fn quest_helper_tick(&mut self) {
+        let active = self.screen == crate::app::Screen::Main
+            && !self.demo
+            && self.account.is_some()
+            && self.conn == crate::app::ConnState::Online
+            && self.rencord.enabled(rencord::plugins::quest_helper::ID).is_some();
+        if self.quest_helper_checks.due(std::time::Instant::now(), active) {
+            self.backend.send(Command::FetchQuests);
+        }
+    }
+
+    /// Rewards waiting to be claimed, for the Quests row's badge: only
+    /// while QuestHelper is on and inside its filters, matching what it
+    /// would remind about. Unknown until a check has answered.
+    pub fn quest_claimable_badge(&self) -> u32 {
+        let Some(plugin) = self.rencord.enabled(rencord::plugins::quest_helper::ID) else {
+            return 0;
+        };
+        let Some(Ok(list)) = &self.quests else {
+            return 0;
+        };
+        let filters = rencord::plugins::quest_helper::Filters::from_settings(&plugin.settings);
+        rencord::plugins::quest_helper::claimable_count(list, &filters).min(u32::MAX as usize) as u32
+    }
+
     pub fn open_store_page(&mut self, page: StorePage) {
         self.friends_open = true;
         self.requests_open = false;

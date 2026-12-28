@@ -1551,7 +1551,17 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             let (quests, orbs) = tokio::join!(http.quests(), http.orb_balance());
                             em.emit(Event::Quests(quests.map(|q| (q, orbs.ok())).map_err(|e| format!("{e:#}"))));
                         }
-                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't claim the reward: {e}", &[("e", &format!("{e:#}"))]))),
+                        Err(e) => {
+                            let error = format!("{e:#}");
+                            // A captcha demand can't be answered on this
+                            // path: say so and point at Discord itself,
+                            // instead of showing the raw refusal.
+                            if rencord::plugins::quest_helper::claim_error_is_captcha(&error) {
+                                em.emit(Event::Error(crate::i18n::tr("Discord asked for a captcha to claim this reward, which RustCord can't answer here. Claim it in Discord itself; the reward stays waiting.").into()));
+                            } else {
+                                em.emit(Event::Error(crate::i18n::trf("Couldn't claim the reward: {e}", &[("e", &error)])));
+                            }
+                        }
                     }
                 });
             }

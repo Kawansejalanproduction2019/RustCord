@@ -410,6 +410,10 @@ pub struct VoicePrefs {
     /// Default User Volume and ringtone/call-cue volumes (None: as before).
     #[serde(default)]
     pub call_sound_mixer: crate::ui::call_sound_mixer::CallSoundMixer,
+    /// Receive mixer: Auto Loudness, Smart Mix, per-person EQ / pan /
+    /// denoise, and one snapshot per room (off/flat until chosen).
+    #[serde(default)]
+    pub receive_mixer: crate::ui::call_sound_mixer::ReceiveMixerPrefs,
     /// "Stream Volume" per streamer (0–500 %), kept for their next stream like Discord's.
     pub stream_volumes: std::collections::HashMap<u64, f32>,
     /// Streamers whose stream plays silent for you (a stream's "Mute"), kept like the volume.
@@ -550,6 +554,7 @@ impl Default for VoicePrefs {
             sounds: true,
             user_volumes: Default::default(),
             call_sound_mixer: Default::default(),
+            receive_mixer: Default::default(),
             stream_volumes: Default::default(),
             stream_mutes: Default::default(),
             stream_attenuation: true,
@@ -631,6 +636,7 @@ impl VoicePrefs {
         let old = std::mem::take(self);
         self.user_volumes = old.user_volumes;
         self.call_sound_mixer = old.call_sound_mixer;
+        self.receive_mixer = old.receive_mixer;
         self.stream_volumes = old.stream_volumes;
         self.stream_mutes = old.stream_mutes;
         self.local_mutes = old.local_mutes;
@@ -817,6 +823,7 @@ impl VoiceUi {
     /// Hand the preferences to running and future calls (cheap; fine while dragging).
     pub fn apply(&self) {
         voice::set_audio_settings(&self.prefs.audio());
+        voice::set_receive_mix(self.prefs.receive_mixer.to_voice());
         voice::set_video_hardware_acceleration(self.prefs.video_hardware_acceleration);
         voice::set_fullscreen_fix(self.prefs.fullscreen_fix);
         // (Push to Talk without a key yet would mute you for good: voice activity until one is set.)
@@ -1014,6 +1021,36 @@ impl VoiceUi {
     }
 }
 
+/// MeetingTranscript's coordinator state: the panel, the transcript
+/// session, the finished recording files and an import in flight. The
+/// recorder itself lives in the voice crate's live tap
+/// (`voice::record`), fed by the media loop; this owns everything the
+/// panel's clicks ask for. See docs/fork11-record-transcript.md.
+#[derive(Default)]
+pub struct RecordState {
+    pub panel: crate::ui::record_panel::RecordPanel,
+    session: rencord::plugins::meeting_transcript::Session,
+    /// Finished recording files, for display and one-click delete.
+    finished: Vec<voice::record::RecordedFile>,
+    /// The saved notes markdown, deleted with everything else.
+    notes: Option<std::path::PathBuf>,
+    /// Where recordings go (the local recordings folder).
+    dir: Option<std::path::PathBuf>,
+    channel_name: String,
+    /// The config the session last started/reconfigured with.
+    config: Option<rencord::plugins::meeting_transcript::TranscriptConfig>,
+    /// An import running on its worker thread.
+    import_rx: Option<
+        std::sync::mpsc::Receiver<(
+            rencord::plugins::meeting_transcript::Participant,
+            Result<Vec<rencord::plugins::meeting_transcript::RawSegment>, String>,
+        )>,
+    >,
+    seeded_keywords: bool,
+    synced_segments: usize,
+    synced_alerts: usize,
+}
+
 impl RustCord {
     /// The bitrate to send at in `channel`: its own setting, capped by its server's boost
     /// level, 64 kbit/s where it has none (DM calls).
@@ -1035,7 +1072,48 @@ impl RustCord {
     /// Discord's voice cue for `cue`, if sounds are on.
     pub fn voice_cue(&mut self, cue: crate::audio::Cue) {
         if self.voice_ui.prefs.sounds && self.prefs.sounds_allowed() && !self.prefs.muted_cues.iter().any(|c| c == cue.name()) {
-            self.audio.cue(cue, self.voice_ui.prefs.call_sound_mixer.call_cue_gain(self.voice_ui.prefs.output_volume / 100.0, self.prefs.notification_gain()));
+            // Smart Mix: cues duck behind the focus voice, like everyone
+            // else, so a chime never talks over who you are listening to.
+            let mixer = &self.voice_ui.prefs.receive_mixer;
+            let me = self.store.me_id().map(|id| id.0);
+            // Only a focus you can hear ducks cues: someone muted for you
+            // does not, and a focus who is not in this room (a snapshot
+            // from another visit) falls back to whoever is speaking.
+            let audible = |user: u64| self.voice_ui.playback_gain(Id(user)) > 0.0;
+            let focus_speaking = self.voice.as_ref().is_some_and(|v| {
+                let in_room = |user: u64| {
+                    self.store
+                        .voice
+                        .get(&v.channel)
+                        .is_some_and(|users| users.iter().any(|id| id.0 == user))
+                };
+                match mixer.focus {
+                    Some(focus) if in_room(focus) => {
+                        v.speaking.contains(&focus) && audible(focus)
+                    }
+                    _ => v
+                        .speaking
+                        .iter()
+                        .any(|user| Some(*user) != me && audible(*user)),
+                }
+            });
+            let duck = mixer.cue_duck(focus_speaking);
+            self.audio.cue(cue, self.voice_ui.prefs.call_sound_mixer.call_cue_gain(self.voice_ui.prefs.output_volume / 100.0, self.prefs.notification_gain()) * duck);
+        }
+    }
+
+    /// The receive mixer changed (a slider, a toggle, a focus pick):
+    /// apply it to the call at once, keep it as this room's snapshot,
+    /// and save on `save` (a slider let go, a toggle clicked).
+    pub fn receive_mixer_changed(&mut self, save: bool) {
+        if let Some(v) = &self.voice {
+            let room = v.channel.0;
+            self.voice_ui.prefs.receive_mixer.save_room(room);
+        }
+        if save {
+            self.voice_ui.changed();
+        } else {
+            self.voice_ui.apply();
         }
     }
 
@@ -1489,7 +1567,7 @@ impl RustCord {
 
     // The audio worker caps saved values at playback, so switching the plugin
     // off takes effect mid-call without losing the previous slider positions.
-    pub fn apply_audio_plugins(&self) {
+    pub fn apply_audio_plugins(&mut self) {
         use rencord::plugins::voice_effects;
         let effects = self.rencord.enabled(voice_effects::ID).map(|p| voice_effects::options(&p.settings)).unwrap_or_default();
         voice::set_voice_effects(voice::VoiceEffects {
@@ -1498,6 +1576,496 @@ impl RustCord {
         use rencord::plugins::volume_booster::{ID, highest};
         let limit = self.rencord.enabled(ID).map_or(200, |p| highest(&p.settings.text("highestVolume")));
         voice::set_volume_limit(limit);
+        // MicSoundboard's scene ambience: the plugin's scene/volume/duck,
+        // or scene 0 with the plugin off. The backend keeps it and applies
+        // it to the running call and every later one.
+        let (scene, volume_percent, duck) = match self.mic_soundboard() {
+            Some(options) => (
+                options.scene.id(),
+                (options.scene_volume * 100.0).round().clamp(0.0, 100.0) as u8,
+                options.scene_duck,
+            ),
+            None => (0, 0, true),
+        };
+        self.backend.send(Command::VoiceScene { scene, volume_percent, duck });
+        // MeetingTranscript switched off: recording and noting stop now.
+        if self.rencord.enabled(rencord::plugins::meeting_transcript::ID).is_none() {
+            self.stop_record_session(voice::record::StopReason::PluginOff);
+        }
+    }
+
+    // ---- MeetingTranscript: record + transcript coordinator ----
+
+    fn record_roster(&self) -> Vec<(u64, String)> {
+        let Some(v) = self.voice.as_ref() else { return Vec::new() };
+        let (guild, channel) = (v.guild, v.channel);
+        let mut ids: Vec<Id> = self.store.voice.get(&channel).cloned().unwrap_or_default();
+        if let Some(me) = self.store.me_id() {
+            if !ids.contains(&me) {
+                ids.insert(0, me);
+            }
+        }
+        ids.into_iter()
+            .map(|id| {
+                let user = if Some(id) == self.store.me_id() {
+                    self.store.me.as_ref()
+                } else {
+                    self.store.users.get(&id)
+                };
+                let name = user
+                    .map(|u| self.store.name_in(guild, Some(channel), u))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("user-{}", id.0));
+                (id.0, name)
+            })
+            .collect()
+    }
+
+    fn transcript_config(
+        &self,
+        filter: rencord::plugins::meeting_transcript::ParticipantFilter,
+        keywords: Vec<String>,
+    ) -> rencord::plugins::meeting_transcript::TranscriptConfig {
+        use rencord::plugins::meeting_transcript as mt;
+        let settings = self.rencord.enabled(mt::ID).map(|p| p.settings.clone());
+        let own_name = self
+            .store
+            .me_id()
+            .and_then(|me| self.record_roster().into_iter().find(|(id, _)| *id == me.0))
+            .map(|(_, name)| name)
+            .or_else(|| self.store.me.as_ref().map(|u| u.display_name().to_string()))
+            .unwrap_or_default();
+        mt::TranscriptConfig {
+            filter,
+            keywords,
+            own_name,
+            alert_on_own_name: settings.as_ref().is_none_or(|s| s.bool("alertOwnName")),
+        }
+    }
+
+    fn record_dir(&mut self) -> Option<std::path::PathBuf> {
+        if self.record.dir.is_none() {
+            self.record.dir = crate::paths::config_dir().map(|d| d.join("recordings"));
+        }
+        self.record.dir.clone()
+    }
+
+    /// Stop recorder + transcript session + panel together. Every leave,
+    /// disconnect, call error and plugin-off path goes through here.
+    pub fn stop_record_session(&mut self, reason: voice::record::StopReason) {
+        let was_recording = voice::record::live_status().recording || self.record.panel.recording.is_some();
+        let was_noting = self.record.session.is_on() || self.record.panel.transcript_on;
+        let files = match reason {
+            voice::record::StopReason::LeftVoice => voice::record::live_on_voice_left(),
+            other => voice::record::stop_live(other),
+        };
+        if let Ok(files) = files {
+            for file in files {
+                if !self.record.finished.iter().any(|f| f.path == file.path) {
+                    self.record.finished.push(file);
+                }
+            }
+        }
+        self.record.session.on_voice_left();
+        self.record.panel.on_voice_left();
+        if was_recording || was_noting {
+            self.record.panel.finished_files = self
+                .record
+                .finished
+                .iter()
+                .map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                .collect();
+            self.record.panel.status_line = match reason {
+                voice::record::StopReason::PluginOff => {
+                    "Plugin dimatikan: rekaman dan noting berhenti.".to_string()
+                }
+                _ => "Keluar voice: rekaman dan noting berhenti. File tetap lokal.".to_string(),
+            };
+        }
+    }
+
+    /// Bring the panel in line with the roster, the engine setting, the
+    /// recorder and the session. Called before the panel is drawn.
+    fn sync_record_panel(&mut self) {
+        use crate::ui::record_panel::{PanelParticipant, RecordingView, SourceChoice};
+        use rencord::plugins::meeting_transcript as mt;
+        self.poll_record_import();
+        // Roster, keeping each person's noted checkbox.
+        let roster = self.record_roster();
+        let noted: std::collections::HashMap<u64, bool> = self
+            .record
+            .panel
+            .participants
+            .iter()
+            .map(|p| (p.user_id, p.noted))
+            .collect();
+        self.record.panel.participants = roster
+            .iter()
+            .map(|(user_id, name)| PanelParticipant {
+                user_id: *user_id,
+                name: name.clone(),
+                noted: noted.get(user_id).copied().unwrap_or(true),
+            })
+            .collect();
+        if self.record.panel.import_speaker >= self.record.panel.participants.len() {
+            self.record.panel.import_speaker = 0;
+        }
+        let live_people: Vec<voice::record::Participant> = roster
+            .iter()
+            .map(|(user_id, name)| voice::record::Participant { user_id: *user_id, name: name.clone() })
+            .collect();
+        voice::record::set_live_participants(&live_people);
+        // Engine truth from the setting; empty paths are NoEngine.
+        let settings = self.rencord.enabled(mt::ID).map(|p| p.settings.clone());
+        if let Some(settings) = &settings {
+            if !self.record.seeded_keywords {
+                self.record.seeded_keywords = true;
+                if self.record.panel.keywords.is_empty() {
+                    self.record.panel.keywords = settings.text("keywords");
+                }
+            }
+            self.record.panel.engine = mt::engine_from_settings(settings).status();
+        }
+        // Recorder truth: the indicator follows the live recorder, so a
+        // lifecycle stop or a disk error shows up here even if the panel
+        // was not drawn when it happened.
+        let status = voice::record::live_status();
+        if status.recording {
+            self.record.panel.start_pending = false;
+            self.record.panel.recording = Some(RecordingView {
+                source: match status.source {
+                    Some(voice::record::RecordSource::Own) => SourceChoice::Own,
+                    Some(voice::record::RecordSource::PerParticipant) => SourceChoice::PerParticipant,
+                    _ => SourceChoice::Room,
+                },
+                elapsed: status.elapsed,
+                file_names: status
+                    .files
+                    .iter()
+                    .map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                    .collect(),
+            });
+            self.ctx.request_repaint_after(Duration::from_secs(1));
+        } else if self.record.panel.recording.is_some() || self.record.panel.start_pending {
+            for file in status.files {
+                if !self.record.finished.iter().any(|f| f.path == file.path) {
+                    self.record.finished.push(file);
+                }
+            }
+            let names: Vec<String> = self
+                .record
+                .finished
+                .iter()
+                .map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                .collect();
+            let note = voice::record::live_last_error()
+                .map(|e| format!("Rekaman berhenti: {e}"))
+                .unwrap_or_else(|| "Rekaman berhenti.".to_string());
+            self.record.panel.recording_stopped(names, note);
+        }
+        self.record.panel.transcript_on = self.record.session.is_on();
+        // Segments/alerts/summary, only when they changed.
+        let (segments, alerts) = (self.record.session.segments().len(), self.record.session.alerts().len());
+        if segments != self.record.synced_segments || alerts != self.record.synced_alerts {
+            self.record.synced_segments = segments;
+            self.record.synced_alerts = alerts;
+            self.record.panel.segments = self.record.session.segments().to_vec();
+            self.record.panel.alerts = self.record.session.alerts().to_vec();
+            self.record.panel.summary = self.record.session.summary();
+        }
+        if self.record.import_rx.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Checkbox/keyword edits while noting is on reconfigure the session.
+    fn record_reconfigure_if_changed(&mut self) {
+        if !self.record.session.is_on() {
+            return;
+        }
+        let config = self.transcript_config(self.record.panel.filter(), self.record.panel.keyword_list());
+        let changed = self.record.config.as_ref().is_none_or(|old| {
+            old.filter != config.filter || old.keywords != config.keywords || old.own_name != config.own_name
+        });
+        if changed {
+            self.record.session.reconfigure(config.clone());
+            self.record.config = Some(config);
+        }
+    }
+
+    fn poll_record_import(&mut self) {
+        let Some(rx) = &self.record.import_rx else { return };
+        match rx.try_recv() {
+            Ok((speaker, Ok(raw))) => {
+                self.record.import_rx = None;
+                let mut noted = 0;
+                for segment in raw {
+                    if self
+                        .record
+                        .session
+                        .ingest(&speaker, segment.start, segment.end, &segment.text)
+                        .is_some()
+                    {
+                        noted += 1;
+                    }
+                }
+                self.record.synced_segments = usize::MAX;
+                self.record.panel.status_line = if noted > 0 {
+                    format!("Transkrip masuk: {noted} segmen dari {}.", speaker.name)
+                } else {
+                    "Tidak ada segmen yang dicatat (pembicara terfilter atau file sepi).".to_string()
+                };
+            }
+            Ok((_, Err(error))) => {
+                self.record.import_rx = None;
+                self.record.panel.status_line = format!("Impor gagal: {error}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.record.import_rx = None;
+                self.record.panel.status_line = "Impor berhenti tanpa hasil.".to_string();
+            }
+        }
+    }
+
+    /// Execute one panel click. The panel never fakes state: confirmations
+    /// and failures are reported back into it here.
+    fn record_action(&mut self, action: crate::ui::record_panel::PanelAction) {
+        use crate::ui::record_panel::{PanelAction, RecordingView, SourceChoice};
+        use rencord::plugins::meeting_transcript as mt;
+        match action {
+            PanelAction::StartRecording { source } => {
+                if self.rencord.enabled(mt::ID).is_none() {
+                    self.record.panel.recording_failed("Plugin MeetingTranscript belum nyala.".into());
+                    return;
+                }
+                let Some(channel) = self.voice.as_ref().map(|v| v.channel) else {
+                    self.record.panel.recording_failed("Masuk voice dulu, baru rekam.".into());
+                    return;
+                };
+                let Some(dir) = self.record_dir() else {
+                    self.record.panel.recording_failed("Folder rekaman lokal tidak ditemukan.".into());
+                    return;
+                };
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    self.record.panel.recording_failed(format!("Folder rekaman tidak bisa dibuat: {error}"));
+                    return;
+                }
+                let channel_name = self.store.channel_name(channel);
+                let people: Vec<voice::record::Participant> = self
+                    .record_roster()
+                    .into_iter()
+                    .map(|(user_id, name)| voice::record::Participant { user_id, name })
+                    .collect();
+                let now = chrono::Local::now();
+                let config = voice::record::RecordConfig::new(
+                    dir.clone(),
+                    channel_name.clone(),
+                    match source {
+                        SourceChoice::Own => voice::record::RecordSource::Own,
+                        SourceChoice::Room => voice::record::RecordSource::Room,
+                        SourceChoice::PerParticipant => voice::record::RecordSource::PerParticipant,
+                    },
+                    now.timestamp(),
+                    now.offset().local_minus_utc() / 60,
+                );
+                match voice::record::start_live_manual(config, &people) {
+                    Ok(status) => {
+                        self.record.channel_name = channel_name;
+                        self.record.panel.confirm_recording(RecordingView {
+                            source,
+                            elapsed: status.elapsed,
+                            file_names: status
+                                .files
+                                .iter()
+                                .map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                                .collect(),
+                        });
+                        self.record.panel.status_line = format!("Merekam ke folder lokal: {}", dir.display());
+                    }
+                    Err(error) => self.record.panel.recording_failed(format!("Rekaman gagal mulai: {error}")),
+                }
+            }
+            PanelAction::StopRecording => match voice::record::stop_live(voice::record::StopReason::Manual) {
+                Ok(files) => {
+                    for file in files {
+                        if !self.record.finished.iter().any(|f| f.path == file.path) {
+                            self.record.finished.push(file);
+                        }
+                    }
+                    let names: Vec<String> = self
+                        .record
+                        .finished
+                        .iter()
+                        .map(|f| f.path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                        .collect();
+                    let where_ = self
+                        .record
+                        .dir
+                        .as_ref()
+                        .map(|d| format!(" di {}", d.display()))
+                        .unwrap_or_default();
+                    self.record
+                        .panel
+                        .recording_stopped(names, format!("Rekaman tersimpan lokal{where_}."));
+                }
+                Err(error) => {
+                    let names = self.record.panel.finished_files.clone();
+                    self.record.panel.recording_stopped(names, format!("Rekaman gagal ditutup rapi: {error}"));
+                }
+            },
+            PanelAction::StartTranscript { filter, keywords } => {
+                let config = self.transcript_config(filter, keywords);
+                self.record.session.start_manual(config.clone());
+                self.record.config = Some(config);
+                self.record.panel.transcript_on = true;
+                self.record.panel.status_line = match &self.record.panel.engine {
+                    mt::EngineStatus::Ready { .. } => {
+                        "Noting nyala. Impor file rekaman untuk transkrip lokal.".to_string()
+                    }
+                    mt::EngineStatus::Unavailable { .. } => {
+                        "Noting nyala, tapi belum ada engine transkrip lokal: belum ada teks yang dicatat.".to_string()
+                    }
+                };
+            }
+            PanelAction::StopTranscript => {
+                self.record.session.stop();
+                self.record.panel.transcript_on = false;
+                self.record.panel.status_line = "Noting berhenti. Catatan tetap ada sampai dihapus.".to_string();
+            }
+            PanelAction::ImportFile { path, speaker } => {
+                if self.record.import_rx.is_some() {
+                    self.record.panel.status_line = "Impor lain masih jalan.".to_string();
+                    return;
+                }
+                let Some(settings) = self.rencord.enabled(mt::ID).map(|p| p.settings.clone()) else {
+                    self.record.panel.status_line = "Plugin MeetingTranscript belum nyala.".to_string();
+                    return;
+                };
+                let engine = mt::engine_from_settings(&settings);
+                if let mt::EngineStatus::Unavailable { reason } = engine.status() {
+                    self.record.panel.engine = mt::EngineStatus::Unavailable { reason: reason.clone() };
+                    self.record.panel.status_line = reason;
+                    return;
+                }
+                // Importing is a manual act: noting turns on with the
+                // panel's filter, visibly, if it was off.
+                if !self.record.session.is_on() {
+                    let config = self.transcript_config(self.record.panel.filter(), self.record.panel.keyword_list());
+                    self.record.session.start_manual(config.clone());
+                    self.record.config = Some(config);
+                    self.record.panel.transcript_on = true;
+                }
+                let Some(config) = self.record.config.clone() else { return };
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.record.import_rx = Some(rx);
+                self.record.panel.status_line = "Memproses file rekaman secara lokal...".to_string();
+                let ctx = self.ctx.clone();
+                std::thread::Builder::new()
+                    .name("rustcord-transcript-import".into())
+                    .spawn(move || {
+                        let mut session = mt::Session::new();
+                        session.start_manual(config);
+                        let result = mt::import_file(&mut session, &*engine, &path, &speaker, "id")
+                            .map(|ingested| {
+                                ingested
+                                    .into_iter()
+                                    .map(|i| mt::RawSegment {
+                                        start: i.segment.start,
+                                        end: i.segment.end,
+                                        text: i.segment.text,
+                                    })
+                                    .collect()
+                            })
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send((speaker, result));
+                        ctx.request_repaint();
+                    })
+                    .ok();
+                // A spawn failure leaves the receiver disconnected; the
+                // poll reports it instead of hanging.
+            }
+            PanelAction::DeleteAll => {
+                // An import still running must not resurrect deleted notes.
+                self.record.import_rx = None;
+                if voice::record::live_status().recording {
+                    if let Ok(files) = voice::record::stop_live(voice::record::StopReason::Manual) {
+                        for file in files {
+                            if !self.record.finished.iter().any(|f| f.path == file.path) {
+                                self.record.finished.push(file);
+                            }
+                        }
+                    }
+                    self.record.panel.recording = None;
+                    self.record.panel.start_pending = false;
+                }
+                let removed_notes = self.record.session.delete_all();
+                self.record.synced_segments = 0;
+                self.record.synced_alerts = 0;
+                match voice::record::Recorder::delete_files(&self.record.finished) {
+                    Ok(removed) => {
+                        self.record.finished.clear();
+                        if let Some(notes) = self.record.notes.take() {
+                            let _ = std::fs::remove_file(notes);
+                        }
+                        self.record.panel.status_line =
+                            format!("Dihapus: {removed} file rekaman, {removed_notes} segmen catatan.");
+                    }
+                    Err(error) => {
+                        self.record.panel.status_line = format!("Hapus gagal sebagian: {error}");
+                    }
+                }
+            }
+            PanelAction::SaveNotes => {
+                let Some(dir) = self.record_dir() else {
+                    self.record.panel.status_line = "Folder lokal tidak ditemukan.".to_string();
+                    return;
+                };
+                if let Err(error) = std::fs::create_dir_all(&dir) {
+                    self.record.panel.status_line = format!("Folder catatan tidak bisa dibuat: {error}");
+                    return;
+                }
+                let channel = if self.record.channel_name.is_empty() {
+                    self.voice
+                        .as_ref()
+                        .map(|v| self.store.channel_name(v.channel))
+                        .unwrap_or_else(|| "voice".to_string())
+                } else {
+                    self.record.channel_name.clone()
+                };
+                let now = chrono::Local::now();
+                let name = format!(
+                    "transkrip-{}-{}.md",
+                    voice::record::sanitize_name(&channel),
+                    voice::record::stamp(now.timestamp(), now.offset().local_minus_utc() / 60)
+                );
+                let path = dir.join(name);
+                match std::fs::write(&path, self.record.session.render_markdown(&channel)) {
+                    Ok(()) => {
+                        self.record.panel.status_line = format!("Catatan tersimpan: {}", path.display());
+                        self.record.notes = Some(path);
+                    }
+                    Err(error) => {
+                        self.record.panel.status_line = format!("Catatan gagal disimpan: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The record + meeting-notes panel, drawn in the call view while the
+    /// plugin is on and you are in the call.
+    pub fn record_panel_ui(&mut self, ui: &mut Ui, t: &Theme) {
+        self.sync_record_panel();
+        let actions = crate::ui::record_panel::record_panel(ui, t, &mut self.record.panel);
+        self.record_reconfigure_if_changed();
+        for action in actions {
+            self.record_action(action);
+        }
+    }
+
+    pub fn record_plugin_on(&self) -> bool {
+        self.rencord.enabled(rencord::plugins::meeting_transcript::ID).is_some()
     }
 
     /// Set someone's "User Volume" (percent); applied to the call at once, saved on `save`.
@@ -1595,10 +2163,18 @@ impl RustCord {
             self.toast(why, true);
             return;
         }
-        if self.voice.is_some() {
-            // Streams belong to the channel you're leaving.
+        if let Some(room) = self.voice.as_ref().map(|v| v.channel.0) {
+            // Switching channels ends the old room's recording/noting.
+            self.stop_record_session(voice::record::StopReason::LeftVoice);
+            // The room you're leaving keeps its mixer shape.
+            self.voice_ui.prefs.receive_mixer.save_room(room);
             self.end_streams();
             self.backend.send(Command::VoiceDisconnect);
+        }
+        // This room's saved mixer shape, if it has one, is restored
+        // before anyone is heard; a new room carries the current shape.
+        if self.voice_ui.prefs.receive_mixer.restore_room(channel.0) {
+            self.voice_ui.apply();
         }
         self.voice = Some(VoiceSession {
             guild,
@@ -1751,6 +2327,7 @@ impl RustCord {
     }
 
     pub fn leave_voice(&mut self) {
+        self.stop_record_session(voice::record::StopReason::LeftVoice);
         self.stage_ui_joining_none();
         // The Noise Suppression popout and its mic test go with the call
         // (you stay deafened if the test deafened you, as in Discord).
@@ -1763,6 +2340,9 @@ impl RustCord {
         self.camera_when_connected = None;
         self.end_streams();
         let Some(v) = self.voice.take() else { return };
+        // The room keeps its mixer shape for your next visit.
+        self.voice_ui.prefs.receive_mixer.save_room(v.channel.0);
+        self.voice_ui.changed();
         self.voice_warning_watch();
         if crate::diagnostics::dev_var_os("RUSTCORD_DEV_CALL").is_some() {
             return;
@@ -1837,6 +2417,7 @@ impl RustCord {
                         if joined && (v.connected || v.dropped) {
                             // Joined voice elsewhere: Discord moves the call there (like the official app).
                             log::info!("voice: joined on another device; leaving here");
+                            self.stop_record_session(voice::record::StopReason::LeftVoice);
                             self.backend.send(Command::VoiceDisconnect);
                             self.voice = None;
                             self.toast(crate::i18n::tr("You joined voice on another device."), false);
@@ -1853,6 +2434,7 @@ impl RustCord {
                     }
                     // Disconnected by a moderator, or left elsewhere.
                     OwnState::Gone => {
+                        self.stop_record_session(voice::record::StopReason::LeftVoice);
                         self.backend.send(Command::VoiceDisconnect);
                         self.voice = None;
                         self.voice_cue(crate::audio::Cue::Leave);
@@ -1898,6 +2480,8 @@ impl RustCord {
             _ => return,
         }
         if moved {
+            // Moved to another channel: the old room's recording ends.
+            self.stop_record_session(voice::record::StopReason::LeftVoice);
             if let Some(channel) = self.voice.as_ref().map(|v| v.channel) {
                 log::info!("voice: moved to channel {channel}");
                 self.backend.send(Command::VoiceMoved(channel));
@@ -1937,6 +2521,12 @@ impl RustCord {
     /// The call dropped (or never came up): rejoin automatically, waiting a little longer
     /// each time; after `REJOIN_BACKOFF.len()` tries in a row, give up and say why.
     fn schedule_rejoin(&mut self, why: String) {
+        if self.voice.is_none() {
+            return;
+        }
+        // The call dropped: recording and noting end with it, they do not
+        // silently continue into the rejoined call.
+        self.stop_record_session(voice::record::StopReason::LeftVoice);
         let Some(v) = self.voice.as_mut() else { return };
         if v.attempt >= REJOIN_BACKOFF.len() {
             log::warn!("voice: giving up after {} rejoins: {why}", v.attempt);
@@ -1986,6 +2576,7 @@ impl RustCord {
 
     /// Drives rejoins and the join timeout; cheap, runs every frame.
     pub fn voice_tick(&mut self) {
+        self.poll_record_import();
         let now = Instant::now();
         // Send at the channel's bitrate, as Discord clients do; it can change mid-call.
         if let Some(v) = self.voice.as_ref() {
@@ -2120,6 +2711,8 @@ impl RustCord {
                     // deleted. Send nothing, as Discord's client: a move brings a new voice
                     // server, anything else a voice state with no channel.
                     Some(r) if wait_for_voice_update(&r) => {
+                        self.stop_record_session(voice::record::StopReason::LeftVoice);
+                        let Some(v) = self.voice.as_mut() else { return };
                         v.started = false;
                         v.connected = false;
                         v.dropped = true;
@@ -2130,6 +2723,7 @@ impl RustCord {
                     // Discord ended this device's call on purpose (rate limited): don't fight it.
                     Some(r) if r.contains("disconnected this device") => {
                         let channel = v.channel;
+                        self.stop_record_session(voice::record::StopReason::LeftVoice);
                         self.voice = None;
                         self.voice_cue(crate::audio::Cue::Leave);
                         self.toast(crate::i18n::trf("Voice disconnected: {r}", &[("r", &r)]), true);

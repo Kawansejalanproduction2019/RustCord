@@ -32,7 +32,7 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.6",
+    version: "0.4.62-fork.7",
     date: (2026, 12, 28),
     sections: &[
         Section {
@@ -48,6 +48,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
             kind: Kind::Fixed,
             changes: &[
                 ("Voice channel timer matches Discord.", "The header timer reads Discord's session start time, and per-person timers are gone."),
+                ("Updates arrive on their own.", "The fork checks for a new release every fifteen minutes, not every six hours."),
             ],
         },
     ],

@@ -64,7 +64,9 @@ fn discovery_and_confirmation_are_separate() {
         .join("plugin.wasm");
     fs::remove_file(&path).unwrap();
     let mut host = tree.scan();
-    assert_eq!(host.entries.len(), 1);
+    // The folder plugin, plus the bundled Voice Tags.
+    assert_eq!(host.entries.len(), 2);
+    assert_eq!(host.entries[0].id, "example");
     assert!(host.entries[0].hash.is_none());
     fs::write(&path, module("i64.const 0")).unwrap();
     host.enable(0);
@@ -85,7 +87,11 @@ fn duplicate_ids_and_oversized_files_fail_closed() {
     let a = tree.add("one", &[]);
     let b = tree.add("two", &[]);
     fs::copy(a.join("manifest.json"), b.join("manifest.json")).unwrap();
-    assert!(tree.scan().entries.is_empty());
+    // Both copies of the duplicated id are dropped; only the bundled
+    // plugin, which no folder claimed, is still listed.
+    let scanned = tree.scan();
+    assert_eq!(scanned.entries.len(), 1);
+    assert!(scanned.entries[0].bundled());
     fs::File::create(b.join("manifest.json"))
         .unwrap()
         .set_len(MANIFEST as u64 + 1)
@@ -95,7 +101,8 @@ fn duplicate_ids_and_oversized_files_fail_closed() {
         .set_len(MODULE as u64 + 1)
         .unwrap();
     let mut host = tree.scan();
-    assert_eq!(host.entries.len(), 1);
+    assert_eq!(host.entries.len(), 2);
+    assert_eq!(host.entries[0].id, "one");
     host.enable(0);
     assert!(host.entries[0].failed && host.entries[0].hash.is_none());
     assert!(Guest::new(&vec![0; MODULE + 1], &[Permission::TextOutgoing]).is_none());
@@ -603,4 +610,79 @@ fn voice_tags_built_plugin_reproduces_the_core_chip_and_label() {
         answer.label,
         LabelDecision::Text("1:02:03".into(), Tone::Neutral)
     );
+}
+
+#[test]
+fn bundled_voice_tags_is_listed_off_and_runs_when_enabled() {
+    // No plugins folder at all, then an empty one: Voice Tags is there
+    // either way, off, with its manifest's name, permissions and settings.
+    let empty = Tree::new();
+    for root in [PathBuf::from("/nonexistent/rencord-plugins"), empty.0.clone()] {
+        let mut host = External::default();
+        host.reload(&root);
+        assert_eq!(host.entries.len(), 1, "{root:?}");
+        let entry = &host.entries[0];
+        assert_eq!(entry.id, BUNDLED_ID);
+        assert!(entry.bundled());
+        assert!(!entry.enabled(), "bundled does not mean on");
+        assert_eq!(entry.name(), "Voice Tags");
+        assert_eq!(entry.permissions(), [Permission::DecorateVoice]);
+        assert_eq!(entry.settings().len(), 2);
+        // The embedded module is the tested voice-tags build, byte for
+        // byte, and the enable screen fingerprints exactly that.
+        host.enable(0);
+        assert!(host.entries[0].pending && !host.entries[0].enabled());
+        assert_eq!(
+            host.entries[0].hash.as_deref(),
+            Some("c23d6b3cea35d63e778956c295e27ef3daa620cf33557a676141b221a8f14e59")
+        );
+        host.enable(0);
+        assert!(host.entries[0].enabled());
+        // It really decorates: the worn tag as a chip, the elapsed label,
+        // and no timer where the join is unknown.
+        let answer = host.decorate_voice_participant(&request(754)).unwrap();
+        assert_eq!(answer.chips.len(), 1);
+        assert_eq!(answer.chips[0].text, "RSWN");
+        assert_eq!(
+            answer.label,
+            LabelDecision::Text("12:34".into(), Tone::Neutral)
+        );
+        let mut unknown = request(754);
+        unknown.elapsed_secs = None;
+        let answer = host.decorate_voice_participant(&unknown).unwrap();
+        assert_eq!(answer.label, LabelDecision::Hidden);
+        assert_eq!(answer.chips.len(), 1);
+        // A reload turns it off again, like every external plugin.
+        host.reload(&root);
+        assert_eq!(host.entries.len(), 1);
+        assert!(!host.entries[0].enabled());
+        assert_eq!(host.active, 0);
+    }
+}
+
+#[test]
+fn a_manual_voice_tags_copy_wins_over_the_bundled_one() {
+    // The user already copied voice-tags into the folder themselves (the
+    // old zip): one entry, theirs, and their files are left alone.
+    let tree = Tree::new();
+    let dir = tree.add_manifest(
+        "voice-tags",
+        VOICE_TAGS_MANIFEST,
+        &decorate_guest(r#"{"chips":[],"label":null}"#),
+    );
+    let before = fs::read(dir.join("plugin.wasm")).unwrap();
+    let mut host = tree.scan();
+    assert_eq!(host.entries.len(), 1, "never listed twice");
+    assert!(!host.entries[0].bundled());
+    start(&mut host, 0);
+    let answer = host.decorate_voice_participant(&request(754)).unwrap();
+    assert_eq!(answer.label, LabelDecision::Hidden, "the manual copy ran");
+    assert!(answer.chips.is_empty());
+    assert_eq!(fs::read(dir.join("plugin.wasm")).unwrap(), before);
+    // Removing their copy brings the bundled one back on the next scan.
+    fs::remove_dir_all(&dir).unwrap();
+    host.reload(&tree.0);
+    assert_eq!(host.entries.len(), 1);
+    assert!(host.entries[0].bundled());
+    assert!(!host.entries[0].enabled());
 }

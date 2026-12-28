@@ -24,6 +24,13 @@ impl Tree {
         fs::write(dir.join("plugin.wasm"), bytes).unwrap();
         dir
     }
+    fn add_manifest(&self, folder: &str, manifest: &str, bytes: &[u8]) -> PathBuf {
+        let dir = self.0.join(folder);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("manifest.json"), manifest).unwrap();
+        fs::write(dir.join("plugin.wasm"), bytes).unwrap();
+        dir
+    }
     fn scan(&self) -> External {
         let mut host = External::default();
         host.reload(&self.0);
@@ -91,7 +98,7 @@ fn duplicate_ids_and_oversized_files_fail_closed() {
     assert_eq!(host.entries.len(), 1);
     host.enable(0);
     assert!(host.entries[0].failed && host.entries[0].hash.is_none());
-    assert!(Guest::new(&vec![0; MODULE + 1]).is_none());
+    assert!(Guest::new(&vec![0; MODULE + 1], &[Permission::TextOutgoing]).is_none());
 }
 
 #[test]
@@ -204,4 +211,396 @@ fn aggregate_reservation_and_missing_hook() {
     assert_eq!(text, "hello");
     host.filter(false, &mut text);
     assert_eq!(text, "A");
+}
+
+const VOICE_TAGS_MANIFEST: &str = r#"{"api_version":2,"id":"voice-tags","name":"Voice Tags",
+    "description":"Server tag and elapsed time in the voice list.",
+    "permissions":["decorate.voice"],
+    "settings":[{"key":"show_elapsed","kind":"bool","label":"Show elapsed time","default":true},
+                {"key":"show_tag","kind":"bool","label":"Show server tag","default":true}]}"#;
+
+/// A guest whose `decorate_voice_participant` always answers `answer`.
+fn decorate_guest(answer: &str) -> Vec<u8> {
+    let escaped = answer.replace('\\', "\\\\").replace('"', "\\\"");
+    let packed = (16384u64 << 32) | answer.len() as u64;
+    wat::parse_str(format!(
+        r#"(module (memory (export "memory") 1)
+        (data (i32.const 16384) "{escaped}")
+        (func (export "decorate_voice_participant") (param i32) (result i64)
+            i64.const {packed}))"#
+    ))
+    .unwrap()
+}
+
+fn request(elapsed_secs: u64) -> VoiceParticipantRequest {
+    VoiceParticipantRequest {
+        channel_id: "111".into(),
+        guild_id: Some("222".into()),
+        user_id: "333".into(),
+        username: "someone".into(),
+        global_name: Some("Some One".into()),
+        bot: false,
+        server_tag: Some(ServerTagInfo {
+            tag: "RSWN".into(),
+            badge: Some("https://cdn.example/badge.png".into()),
+            guild_id: Some("222".into()),
+        }),
+        muted: false,
+        deafened: false,
+        streaming: false,
+        video: false,
+        elapsed_secs: Some(elapsed_secs),
+        is_me: false,
+    }
+}
+
+#[test]
+fn manifest_v2_is_parsed_and_v1_is_unchanged() {
+    let v2 = parse_manifest(VOICE_TAGS_MANIFEST.as_bytes()).unwrap();
+    assert_eq!(v2.name, "Voice Tags");
+    assert_eq!(v2.permissions, [Permission::DecorateVoice]);
+    assert_eq!(v2.settings.len(), 2);
+    assert_eq!(
+        v2.settings[0].default_value(),
+        crate::SettingValue::Bool(true)
+    );
+    let v1 = parse_manifest(br#"{"api_version":1,"id":"example"}"#).unwrap();
+    assert_eq!(v1.name, "example");
+    assert_eq!(v1.permissions, [Permission::TextOutgoing]);
+    assert!(v1.settings.is_empty());
+}
+
+#[test]
+fn manifests_outside_the_closed_set_are_rejected() {
+    for manifest in [
+        // Version 1 with any new field.
+        r#"{"api_version":1,"id":"a","name":"A"}"#,
+        r#"{"api_version":1,"id":"a","permissions":["text.outgoing"]}"#,
+        // Unknown version, unknown field.
+        r#"{"api_version":3,"id":"a","name":"A","permissions":["decorate.voice"]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice"],"extra":1}"#,
+        // Missing name or permissions, empty or repeated permissions.
+        r#"{"api_version":2,"id":"a","permissions":["decorate.voice"]}"#,
+        r#"{"api_version":2,"id":"a","name":"A"}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":[]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice","decorate.voice"]}"#,
+        // Permissions with no hook in this build are not accepted either:
+        // the enable screen must never promise less than the plugin may do.
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["messages.content"]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.user"]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["everything"]}"#,
+        // Bad settings: repeated key, unknown kind, default outside range,
+        // select default not an option, fields that do not fit the kind.
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice"],"settings":[{"key":"x","kind":"bool","label":"X"},{"key":"x","kind":"bool","label":"Y"}]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice"],"settings":[{"key":"x","kind":"colour","label":"X"}]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice"],"settings":[{"key":"x","kind":"number","label":"X","min":0,"max":10,"default":11}]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice"],"settings":[{"key":"x","kind":"select","label":"X","default":"z","options":[{"value":"a","label":"A"}]}]}"#,
+        r#"{"api_version":2,"id":"a","name":"A","permissions":["decorate.voice"],"settings":[{"key":"x","kind":"bool","label":"X","min":0}]}"#,
+    ] {
+        assert!(parse_manifest(manifest.as_bytes()).is_none(), "{manifest}");
+    }
+}
+
+#[test]
+fn decorate_answers_and_settings_travel_in_the_request() {
+    let tree = Tree::new();
+    tree.add_manifest(
+        "voice-tags",
+        VOICE_TAGS_MANIFEST,
+        &decorate_guest(
+            r#"{"chips":[{"text":"RSWN","badge":"https://cdn.example/badge.png","tone":"neutral","tooltip":"Server tag"}],"label":"12:34","label_tone":"muted"}"#,
+        ),
+    );
+    let mut host = tree.scan();
+    assert_eq!(host.entries[0].name(), "Voice Tags");
+    start(&mut host, 0);
+    let answer = host.decorate_voice_participant(&request(754)).unwrap();
+    assert_eq!(answer.chips.len(), 1);
+    assert_eq!(answer.chips[0].text, "RSWN");
+    assert_eq!(
+        answer.label,
+        LabelDecision::Text("12:34".into(), Tone::Neutral)
+    );
+    // Current setting values are in the request, defaults filled in.
+    let json = voice_request_json(
+        &request(754),
+        &host.entries[0].values,
+        &host.entries[0].declared.settings,
+    );
+    assert!(json.contains(r#""show_elapsed":true"#), "{json}");
+    assert!(json.contains(r#""elapsed_secs":754"#), "{json}");
+    // An unobserved join travels as null, never as a made-up count.
+    let mut unknown = request(754);
+    unknown.elapsed_secs = None;
+    let json = voice_request_json(&unknown, &host.entries[0].values, &host.entries[0].declared.settings);
+    assert!(json.contains(r#""elapsed_secs":null"#), "{json}");
+    assert!(json.contains(r#""tag":"RSWN""#), "{json}");
+    // A changed setting is validated, then travels instead of the default.
+    assert!(host.set_setting(0, "show_elapsed", crate::SettingValue::Bool(false)));
+    assert!(!host.set_setting(0, "show_elapsed", crate::SettingValue::Text("no".into())));
+    assert!(!host.set_setting(0, "undeclared", crate::SettingValue::Bool(true)));
+    let json = voice_request_json(
+        &request(754),
+        &host.entries[0].values,
+        &host.entries[0].declared.settings,
+    );
+    assert!(json.contains(r#""show_elapsed":false"#), "{json}");
+}
+
+#[test]
+fn a_hook_without_its_permission_is_never_called() {
+    // Declares only decorate.voice, but also exports before_send.
+    let tree = Tree::new();
+    let bytes = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (data (i32.const 16384) "{\"chips\":[],\"label\":null}")
+        (func (export "before_send") (param i32) (result i64)
+            (i32.store8 (i32.const 0) (i32.const 88)) i64.const 1)
+        (func (export "decorate_voice_participant") (param i32) (result i64)
+            i64.const 70368744177689))"#,
+    )
+    .unwrap();
+    tree.add_manifest("voice-tags", VOICE_TAGS_MANIFEST, &bytes);
+    let mut host = tree.scan();
+    start(&mut host, 0);
+    let mut text = "hello".to_owned();
+    host.filter(false, &mut text);
+    assert_eq!(text, "hello", "before_send ran without text.outgoing");
+    let answer = host.decorate_voice_participant(&request(5)).unwrap();
+    assert_eq!(answer.label, LabelDecision::Hidden);
+
+    // The mirror image: a text plugin exporting the decoration hook.
+    let tree = Tree::new();
+    tree.add_manifest(
+        "texty",
+        r#"{"api_version":2,"id":"texty","name":"Texty","permissions":["text.outgoing"]}"#,
+        &bytes,
+    );
+    let mut host = tree.scan();
+    start(&mut host, 0);
+    assert!(host.decorate_voice_participant(&request(5)).is_none());
+    let mut text = "hello".to_owned();
+    host.filter(false, &mut text);
+    assert_eq!(text, "X");
+}
+
+#[test]
+fn decorate_no_opinion_is_not_a_failure() {
+    let tree = Tree::new();
+    let bytes = wat::parse_str(
+        r#"(module (memory (export "memory") 1)
+        (func (export "decorate_voice_participant") (param i32) (result i64) i64.const 0))"#,
+    )
+    .unwrap();
+    tree.add_manifest("voice-tags", VOICE_TAGS_MANIFEST, &bytes);
+    let mut host = tree.scan();
+    start(&mut host, 0);
+    for _ in 0..5 {
+        assert!(host.decorate_voice_participant(&request(5)).is_none());
+    }
+    assert!(host.entries[0].enabled());
+    assert!(!host.entries[0].failed);
+}
+
+#[test]
+fn decorate_failures_fall_back_and_disable_at_three() {
+    for answer in [
+        "not json",
+        r#"{"chips":[{"text":"waytoolongchiptext"}]}"#,
+        r#"{"chips":[{"text":"A"},{"text":"B"},{"text":"C"}]}"#,
+        r#"{"chips":[{"text":"A","badge":"http://example.com/b.png"}]}"#,
+        r#"{"label":"12:34","label_tone":"loud"}"#,
+    ] {
+        let tree = Tree::new();
+        tree.add_manifest("voice-tags", VOICE_TAGS_MANIFEST, &decorate_guest(answer));
+        let mut host = tree.scan();
+        start(&mut host, 0);
+        for i in 1..=3 {
+            assert!(
+                host.decorate_voice_participant(&request(5)).is_none(),
+                "{answer}"
+            );
+            assert_eq!(host.entries[0].enabled(), i < 3, "{answer}");
+        }
+        assert!(host.entries[0].failed);
+        assert!(host.take_failure());
+        assert_eq!(host.active, 0);
+    }
+    // Traps and fuel exhaustion behave the same.
+    for body in ["unreachable", "(loop br 0) unreachable"] {
+        let tree = Tree::new();
+        let bytes = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1)
+            (func (export "decorate_voice_participant") (param i32) (result i64) {body}))"#
+        ))
+        .unwrap();
+        tree.add_manifest("voice-tags", VOICE_TAGS_MANIFEST, &bytes);
+        let mut host = tree.scan();
+        start(&mut host, 0);
+        for i in 1..=3 {
+            assert!(host.decorate_voice_participant(&request(5)).is_none());
+            assert_eq!(host.entries[0].enabled(), i < 3, "{body}");
+        }
+        assert!(host.entries[0].failed);
+    }
+}
+
+#[test]
+fn decorate_answers_are_cached_by_exact_request() {
+    // Answers once, then traps: a repeat of the same request must come
+    // from the cache, and a changed elapsed second must ask again.
+    let answer = r#"{"chips":[],"label":"0:05"}"#;
+    let escaped = answer.replace('"', "\\\"");
+    let packed = (16384u64 << 32) | answer.len() as u64;
+    let bytes = wat::parse_str(format!(
+        r#"(module (memory (export "memory") 1)
+        (global $calls (mut i32) (i32.const 0))
+        (data (i32.const 16384) "{escaped}")
+        (func (export "decorate_voice_participant") (param i32) (result i64)
+            (if (i32.gt_u (global.get $calls) (i32.const 0)) (then unreachable))
+            (global.set $calls (i32.const 1))
+            i64.const {packed}))"#
+    ))
+    .unwrap();
+    let tree = Tree::new();
+    tree.add_manifest("voice-tags", VOICE_TAGS_MANIFEST, &bytes);
+    let mut host = tree.scan();
+    start(&mut host, 0);
+    let first = host.decorate_voice_participant(&request(5)).unwrap();
+    assert_eq!(host.decorate_voice_participant(&request(5)), Some(first));
+    assert!(host.entries[0].enabled(), "the cache spared the guest");
+    assert!(host.decorate_voice_participant(&request(6)).is_none());
+    assert!(host.entries[0].enabled(), "one strike, not three");
+    // Changing a setting clears the cache, so the guest is asked again.
+    assert!(host.set_setting(0, "show_elapsed", crate::SettingValue::Bool(false)));
+    assert!(host.decorate_voice_participant(&request(5)).is_none());
+}
+
+#[test]
+fn label_decisions_and_unknown_fields() {
+    let hidden = parse_decoration(r#"{"chips":[],"label":null,"future":true}"#).unwrap();
+    assert_eq!(hidden.label, LabelDecision::Hidden);
+    let core = parse_decoration(r#"{"chips":[]}"#).unwrap();
+    assert_eq!(core.label, LabelDecision::Core);
+    let text = parse_decoration(r#"{"label":"1:02:03","label_tone":"accent"}"#).unwrap();
+    assert_eq!(
+        text.label,
+        LabelDecision::Text("1:02:03".into(), Tone::Accent)
+    );
+    assert!(parse_decoration(r#"{"label":""}"#).is_none());
+    assert!(parse_decoration(r#"[]"#).is_none());
+    assert!(parse_decoration(r#"{"chips":{}}"#).is_none());
+}
+
+#[test]
+fn warnings_name_each_permission_and_the_leak_pair() {
+    let tree = Tree::new();
+    tree.add_manifest(
+        "both",
+        r#"{"api_version":2,"id":"both","name":"Both","permissions":["decorate.voice","text.outgoing"]}"#,
+        &[],
+    );
+    tree.add("plain", &[]);
+    let host = tree.scan();
+    let both = host.entries.iter().find(|e| e.id == "both").unwrap();
+    assert_eq!(both.warnings().len(), 3);
+    assert!(both.warnings()[2].contains("remember who it saw"));
+    let plain = host.entries.iter().find(|e| e.id == "plain").unwrap();
+    assert_eq!(plain.warnings().len(), 1);
+    assert!(plain.warnings()[0].contains("private messages"));
+}
+
+#[test]
+fn a_manifest_changed_after_the_fingerprint_is_not_confirmed() {
+    let tree = Tree::new();
+    let dir = tree.add_manifest(
+        "voice-tags",
+        VOICE_TAGS_MANIFEST,
+        &decorate_guest(r#"{"chips":[],"label":null}"#),
+    );
+    let mut host = tree.scan();
+    host.enable(0);
+    assert!(host.entries[0].pending);
+    // Same module, wider permissions than the screen showed.
+    fs::write(
+        dir.join("manifest.json"),
+        r#"{"api_version":2,"id":"voice-tags","name":"Voice Tags","permissions":["decorate.voice","text.outgoing"]}"#,
+    )
+    .unwrap();
+    host.enable(0);
+    assert!(!host.entries[0].enabled());
+    assert!(host.entries[0].failed);
+}
+
+#[test]
+fn external_settings_survive_a_restart_but_the_plugin_stays_off() {
+    let tree = Tree::new();
+    tree.add_manifest(
+        "voice-tags",
+        VOICE_TAGS_MANIFEST,
+        &decorate_guest(r#"{"chips":[],"label":null}"#),
+    );
+    let config = tree.0.join("rencord.json");
+    let mut host = crate::Rencord::load(Some(config.clone()));
+    host.reload_external(&tree.0);
+    start(&mut host.external, 0);
+    host.set_external_setting(0, "show_elapsed", crate::SettingValue::Bool(false));
+
+    let mut host = crate::Rencord::load(Some(config));
+    host.reload_external(&tree.0);
+    let entry = &host.external.entries()[0];
+    assert!(!entry.enabled(), "external plugins never restart enabled");
+    assert_eq!(
+        entry.setting_value(&entry.settings()[0]),
+        crate::SettingValue::Bool(false)
+    );
+}
+
+/// The built voice-tags plugin, end to end. Run with
+/// `VOICE_TAGS_WASM=examples/plugins/voice-tags/plugin.wasm cargo test -p
+/// rencord -- --ignored voice_tags`.
+#[test]
+#[ignore = "needs the built voice-tags plugin.wasm"]
+fn voice_tags_built_plugin_reproduces_the_core_chip_and_label() {
+    let path = std::env::var("VOICE_TAGS_WASM").expect("VOICE_TAGS_WASM is set");
+    let bytes = fs::read(path).unwrap();
+    let tree = Tree::new();
+    tree.add_manifest("voice-tags", VOICE_TAGS_MANIFEST, &bytes);
+    let mut host = tree.scan();
+    start(&mut host, 0);
+    let answer = host.decorate_voice_participant(&request(754)).unwrap();
+    assert_eq!(answer.chips.len(), 1);
+    assert_eq!(answer.chips[0].text, "RSWN");
+    assert_eq!(
+        answer.chips[0].badge.as_deref(),
+        Some("https://cdn.example/badge.png")
+    );
+    assert_eq!(
+        answer.label,
+        LabelDecision::Text("12:34".into(), Tone::Neutral)
+    );
+    // Its settings reach it: no elapsed label, and no chip.
+    assert!(host.set_setting(0, "show_elapsed", crate::SettingValue::Bool(false)));
+    let answer = host.decorate_voice_participant(&request(754)).unwrap();
+    assert_eq!(answer.label, LabelDecision::Hidden);
+    assert_eq!(answer.chips.len(), 1);
+    assert!(host.set_setting(0, "show_tag", crate::SettingValue::Bool(false)));
+    let answer = host.decorate_voice_participant(&request(754)).unwrap();
+    assert!(answer.chips.is_empty());
+    // No observed join: the host sends null and the plugin hides the
+    // timer instead of counting from when RustCord opened, while the
+    // chip still shows.
+    assert!(host.set_setting(0, "show_tag", crate::SettingValue::Bool(true)));
+    let mut unknown = request(754);
+    unknown.elapsed_secs = None;
+    let answer = host.decorate_voice_participant(&unknown).unwrap();
+    assert_eq!(answer.label, LabelDecision::Hidden);
+    assert_eq!(answer.chips.len(), 1);
+    // An hour or more formats like the core label.
+    assert!(host.set_setting(0, "show_elapsed", crate::SettingValue::Bool(true)));
+    let answer = host.decorate_voice_participant(&request(3723)).unwrap();
+    assert_eq!(
+        answer.label,
+        LabelDecision::Text("1:02:03".into(), Tone::Neutral)
+    );
 }

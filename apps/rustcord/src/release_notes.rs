@@ -32,7 +32,7 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.4",
+    version: "0.4.62-fork.5",
     date: (2026, 12, 28),
     sections: &[
         Section {
@@ -47,7 +47,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Voice timers tell the truth.", "Elapsed time only shows where the join is known, and a known join survives a restart once confirmed."),
+                ("Voice timers tell the truth.", "Timers read Discord connected_at, so people already in a voice channel show their real elapsed time at once, with the channel timer beside its name."),
             ],
         },
     ],

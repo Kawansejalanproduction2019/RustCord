@@ -640,6 +640,18 @@ const VOICE_SINCE_CONFIRM_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// the file and the maps, oldest pending dropped first.
 const VOICE_SINCE_MAX_ENTRIES: usize = 8192;
 
+/// Discord's own join time from a voice state: `connected_at` is Unix
+/// seconds (Userdoccers, docs.discord.food/resources/voice). The gateway
+/// guild object omits it, so a READY/GUILD_CREATE snapshot may not carry
+/// it; VOICE_STATE_UPDATE, PASSIVE_UPDATE and CALL_* states can. A fresh
+/// Discord app shows timers immediately because it reads this field.
+fn connected_at(v: &Value) -> Option<i64> {
+    let at = v["connected_at"].as_i64().or_else(|| v["connected_at"].as_str().and_then(|t| t.parse().ok()))?;
+    // Authoritative, but not from the future beyond clock skew, and not
+    // before Discord existed.
+    (at > 1_420_070_400 && at <= now_unix() + 300).then_some(at)
+}
+
 /// Where a voice state came from, which decides whether entering a
 /// channel in it may start a timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2962,7 +2974,7 @@ impl Store {
             if !list.contains(&user) {
                 list.push(user);
             }
-            self.note_voice_since(ch, user, before, origin);
+            self.note_voice_since(ch, user, before, origin, connected_at(v));
             let flag = |k: &str| v[k].as_bool().unwrap_or(false);
             self.voice_flags.insert(
                 (ch, user),
@@ -3155,8 +3167,19 @@ impl Store {
     /// initial snapshot is still incomplete, when prior presence is
     /// unknown) only resumes a pending restored join time, and otherwise
     /// the person was already there and shows no timer.
-    fn note_voice_since(&mut self, channel: Id, user: Id, before: Option<Id>, origin: VoiceOrigin) {
+    fn note_voice_since(&mut self, channel: Id, user: Id, before: Option<Id>, origin: VoiceOrigin, connected_at: Option<i64>) {
         let key = (channel, user);
+        // Discord's connected_at beats observed and persisted times, and
+        // shows immediately even for snapshot participants.
+        if let Some(at) = connected_at {
+            self.voice_since_pending.remove(&key);
+            if self.voice_since.get(&key).map(|s| s.unix) != Some(at) {
+                self.voice_since.insert(key, VoiceSince::restored(at, now_unix()));
+                self.voice_since_dirty = true;
+                self.cap_voice_since();
+            }
+            return;
+        }
         if self.voice_since.contains_key(&key) {
             self.voice_since_pending.remove(&key);
             return;
@@ -3285,6 +3308,12 @@ impl Store {
     /// a restored time is still unconfirmed), so no timer is shown.
     pub fn voice_elapsed_secs(&self, channel: Id, user: Id) -> Option<u64> {
         self.voice_since.get(&(channel, user)).map(VoiceSince::elapsed_secs)
+    }
+
+    /// Channel elapsed like Discord's header timer: the longest-connected
+    /// participant's known elapsed, `None` when nobody's join is known.
+    pub fn voice_channel_elapsed_secs(&self, channel: Id) -> Option<u64> {
+        self.voice.get(&channel)?.iter().filter_map(|u| self.voice_elapsed_secs(channel, *u)).max()
     }
 
     /// Mute / deafen / stream / camera flags of `user` in `channel` (all off
@@ -4642,7 +4671,7 @@ mod tests {
     }
 
     /// Someone already in voice in the initial snapshot gets no timer:
-    /// Discord sends no join time, and counting from connect would be
+    /// without connected_at Discord sends no join time, and counting from connect would be
     /// made up. Only a join observed live after the snapshot starts one.
     #[test]
     fn snapshot_voice_participants_get_no_timer() {
@@ -4698,6 +4727,35 @@ mod tests {
         assert!(store.voice_elapsed_secs(Id(11), Id(8)).is_some());
         store.remove_guild(Id(500));
         assert!(store.voice_since.is_empty() && store.voice.is_empty());
+    }
+
+    /// connected_at from Discord shows true elapsed immediately for
+    /// snapshot participants, beats observed/persisted, on every path
+    /// (snapshot, live update, passive update, call snapshot).
+    #[test]
+    fn connected_at_shows_true_elapsed_immediately() {
+        let now = now_unix();
+        let mut store = Store::default();
+        // Snapshot (READY/GUILD_CREATE voice_states) with connected_at.
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11", "connected_at": now - 479 * 3600 - 52 * 60 - 35 }));
+        let e = store.voice_elapsed_secs(Id(11), Id(7)).expect("snapshot timer");
+        assert!((479 * 3600 + 52 * 60 + 35..479 * 3600 + 52 * 60 + 40).contains(&e), "got {e}");
+        assert_eq!(store.voice_channel_elapsed_secs(Id(11)), Some(e));
+        // Live flag update without connected_at keeps it; with a corrected
+        // connected_at it wins over the observed/persisted value.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
+        assert!(store.voice_elapsed_secs(Id(11), Id(7)).is_some_and(|x| x >= e));
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "connected_at": now - 60 }));
+        assert!((60..65).contains(&store.voice_elapsed_secs(Id(11), Id(7)).unwrap()));
+        // PASSIVE_UPDATE path.
+        store.passive_update(&json!({ "guild_id": "500", "updated_voice_states": [{ "user_id": "8", "channel_id": "11", "connected_at": now - 120 }] }));
+        assert!((120..125).contains(&store.voice_elapsed_secs(Id(11), Id(8)).unwrap()));
+        // CALL_CREATE snapshot path.
+        store.voice_state_snapshot(&json!({ "user_id": "9", "channel_id": "21", "connected_at": now - 30 }));
+        assert!((30..35).contains(&store.voice_elapsed_secs(Id(21), Id(9)).unwrap()));
+        // Future/garbage connected_at is ignored, timer stays hidden.
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "10", "channel_id": "11", "connected_at": now + 99999 }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(10)), None);
     }
 
     /// An observed join kept on disk resumes after a restart once the

@@ -10,6 +10,9 @@
 //! save when let go.
 
 use super::SizedOffScreen;
+/// The member menu (moderation.rs) reaches the call sound mixer through
+/// this module; keep that path working.
+pub use super::call_sound_mixer;
 use crate::app::{RustCord, SettingsTab};
 
 use crate::style::{icon, icon_font, overlay, rgba, Theme};
@@ -67,6 +70,8 @@ pub enum Sub {
     MoveTo,
     /// Your stream's frame rate and resolution.
     StreamQuality,
+    /// Someone's receive mixer (EQ, pan, denoise, Smart Mix focus).
+    ReceiveMix(Id),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +145,21 @@ enum Act {
     /// A channel's notification level (3: use the category / server default).
     ChannelNotify(Id, u8),
     Stage(crate::ui::stage::StageAct),
+    /// Auto Loudness / Smart Mix toggled (CallMore).
+    ReceiveLoudness,
+    ReceiveSmart,
+    /// Someone's EQ band (0 bass, 1 mid, 2 treble) in dB, let go.
+    ReceiveEq(Id, usize, f32, bool),
+    /// Someone's pan, -100 (left) to 100 (right), let go.
+    ReceivePan(Id, f32, bool),
+    ReceiveDenoise(Id),
+    /// Make them Smart Mix's focus, or back to following the speaker.
+    ReceiveFocus(Id),
+    ReceiveReset(Id),
+    /// This room's mixer snapshot: save / restore / forget it.
+    RoomSnapshotSave,
+    RoomSnapshotRestore,
+    RoomSnapshotForget,
 }
 
 fn label_font() -> FontId {
@@ -357,6 +377,25 @@ pub fn slider_row_fmt(ui: &mut Ui, t: &Theme, id: egui::Id, label: &str, value: 
     ui.painter().text(pos2(row.left() + 8.0, row.top() + 17.0), Align2::LEFT_CENTER, crate::i18n::tr(label), label_font(), t.text_normal);
     let track = Rect::from_min_max(pos2(row.left() + 8.0, row.top() + 30.0), pos2(row.right() - 8.0, row.top() + 54.0));
     paint_slider_fmt(ui, t, id, track, value, max, text)
+}
+
+/// [`slider_row`] over a signed range (EQ decibels, pan), with its own
+/// bubble text. Returns (changed, let go).
+pub fn slider_row_range(
+    ui: &mut Ui,
+    t: &Theme,
+    id: egui::Id,
+    label: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    text: impl Fn(f32) -> String,
+) -> (bool, bool) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
+    ui.painter().text(pos2(row.left() + 8.0, row.top() + 17.0), Align2::LEFT_CENTER, crate::i18n::tr(label), label_font(), t.text_normal);
+    let track = Rect::from_min_max(pos2(row.left() + 8.0, row.top() + 30.0), pos2(row.right() - 8.0, row.top() + 54.0));
+    paint_slider_range(ui, t, id, track, value, min, max, step, true, label, text)
 }
 
 /// The slider itself in `track` (24 px tall).
@@ -899,6 +938,34 @@ impl RustCord {
                             if check_row(ui, &t, "Show Non-Video Participants", show_non_video).clicked() {
                                 acts.push(Act::ShowNonVideo);
                             }
+                            separator(ui, &t);
+                            // The receive mixer: what you hear, shaped here.
+                            let mixer = &self.voice_ui.prefs.receive_mixer;
+                            if check_row(ui, &t, "Auto Loudness", mixer.loudness)
+                                .on_hover_text(crate::i18n::tr("Level everyone's voice toward the same loudness, slowly."))
+                                .clicked()
+                            {
+                                acts.push(Act::ReceiveLoudness);
+                            }
+                            if check_row(ui, &t, "Smart Mix", mixer.smart)
+                                .on_hover_text(crate::i18n::tr("While the focus speaks, everyone else and call sounds duck smoothly."))
+                                .clicked()
+                            {
+                                acts.push(Act::ReceiveSmart);
+                            }
+                            if let Some(channel) = call_channel {
+                                if item_row(ui, &t, None, "Save Mixer for This Room", false).clicked() {
+                                    acts.push(Act::RoomSnapshotSave);
+                                }
+                                if mixer.has_room(channel.0) {
+                                    if item_row(ui, &t, None, "Restore Room Mixer", false).clicked() {
+                                        acts.push(Act::RoomSnapshotRestore);
+                                    }
+                                    if item_row(ui, &t, None, "Forget Room Mixer", false).clicked() {
+                                        acts.push(Act::RoomSnapshotForget);
+                                    }
+                                }
+                            }
                             if let Some((channel, on)) = previews {
                                 if check_row(ui, &t, "Show New Message Previews", on).clicked() {
                                     acts.push(Act::MessagePreviews(channel));
@@ -1067,6 +1134,29 @@ impl RustCord {
                                 if check_row(ui, &t, "Mute Soundboard", soundboard_mute).clicked() {
                                     acts.push(Act::SoundboardMute(uid));
                                 }
+                                // Their receive mixer: EQ, pan, denoise and
+                                // the Smart Mix focus, in a submenu.
+                                let theirs = self.voice_ui.prefs.receive_mixer.user(uid.0);
+                                let focused = self.voice_ui.prefs.receive_mixer.focus == Some(uid.0);
+                                let summary = if theirs.is_flat() && !focused {
+                                    "Flat, centred".to_string()
+                                } else {
+                                    let mut parts = Vec::new();
+                                    if theirs.bass_db != 0.0 { parts.push(format!("Bass {:+.0}", theirs.bass_db)); }
+                                    if theirs.mid_db != 0.0 { parts.push(format!("Mid {:+.0}", theirs.mid_db)); }
+                                    if theirs.treble_db != 0.0 { parts.push(format!("Treble {:+.0}", theirs.treble_db)); }
+                                    if theirs.pan != 0.0 {
+                                        parts.push(if theirs.pan < 0.0 {
+                                            format!("Left {:.0}", -theirs.pan * 100.0)
+                                        } else {
+                                            format!("Right {:.0}", theirs.pan * 100.0)
+                                        });
+                                    }
+                                    if theirs.denoise { parts.push("Denoise".into()); }
+                                    if focused { parts.push("Focus".into()); }
+                                    parts.join(", ")
+                                };
+                                sub(ui, Sub::ReceiveMix(uid), "Receive Mixer", &summary);
                                 if with_you && check_row(ui, &t, "Disable Video", video_disabled).clicked() {
                                     acts.push(Act::DisableVideo(uid));
                                 }
@@ -1150,7 +1240,7 @@ impl RustCord {
             let choices = match which {
                 Sub::InputDevice => Some(self.voice_ui.device_choices(true)),
                 Sub::OutputDevice => Some(self.voice_ui.device_choices(false)),
-                Sub::InputProfile | Sub::MuteFor | Sub::MoveTo | Sub::StreamQuality => None,
+                Sub::InputProfile | Sub::MuteFor | Sub::MoveTo | Sub::StreamQuality | Sub::ReceiveMix(_) => None,
             };
             let loading = self.voice_ui.devices.is_none();
             // The default device's row as Discord's: "Windows Default" over the device's name.
@@ -1163,7 +1253,11 @@ impl RustCord {
                 .flatten()
                 .map(|c| if c.id.is_none() { text_width(default_label, label_font()).max(text_width(default_sub, FontId::proportional(12.0))) } else { text_width(&c.label, label_font()) })
                 .fold(0.0_f32, f32::max);
-            let sub_w = (widest + 8.0 + 34.0 + 2.0 * PAD + 4.0).clamp(SUB_W, 420.0);
+            let sub_w = if matches!(which, Sub::ReceiveMix(_)) {
+                264.0
+            } else {
+                (widest + 8.0 + 34.0 + 2.0 * PAD + 4.0).clamp(SUB_W, 420.0)
+            };
             let sub_area = egui::Area::new(egui::Id::new("voice_submenu")).order(Order::Tooltip).pivot(pivot).fixed_pos(at).constrain(true).show(ctx, |ui| {
                 menu_frame(&t).show(ui, |ui| {
                     ui.set_width(sub_w - 2.0 * PAD);
@@ -1216,6 +1310,53 @@ impl RustCord {
                             menu_heading(ui, &t, crate::i18n::tr("Screen Resolution"));
                             for max_height in [720u32, 1080, 1440, 0] {
                                 row(ui, &resolution_label(max_height), own.quality.max_height == max_height, max_height != 720, voice::StreamQuality { max_height, ..own.base });
+                            }
+                        }
+                        None if matches!(which, Sub::ReceiveMix(_)) => {
+                            if let Sub::ReceiveMix(uid) = which {
+                                let theirs = self.voice_ui.prefs.receive_mixer.user(uid.0);
+                                let focused = self.voice_ui.prefs.receive_mixer.focus == Some(uid.0);
+                                for (band, label, value) in [
+                                    (0usize, "Bass", theirs.bass_db),
+                                    (1, "Mid", theirs.mid_db),
+                                    (2, "Treble", theirs.treble_db),
+                                ] {
+                                    let mut v = value;
+                                    let (changed, done) = slider_row_range(
+                                        ui, &t, egui::Id::new(("vm_receive_eq", uid.0, band)), label, &mut v,
+                                        -12.0, 12.0, 1.0, |v| format!("{v:+.0} dB"),
+                                    );
+                                    if changed || done {
+                                        acts.push(Act::ReceiveEq(uid, band, v, done));
+                                    }
+                                }
+                                let mut pan = theirs.pan * 100.0;
+                                let (changed, done) = slider_row_range(
+                                    ui, &t, egui::Id::new(("vm_receive_pan", uid.0)), "Pan", &mut pan,
+                                    -100.0, 100.0, 5.0,
+                                    |v| if v < 0.0 { format!("Left {:.0}", -v) } else if v > 0.0 { format!("Right {v:.0}") } else { "Centre".into() },
+                                );
+                                if changed || done {
+                                    acts.push(Act::ReceivePan(uid, pan, done));
+                                }
+                                separator(ui, &t);
+                                if check_row(ui, &t, "Denoise This Person", theirs.denoise)
+                                    .on_hover_text(crate::i18n::tr("Cut their background noise (RNNoise), only for you."))
+                                    .clicked()
+                                {
+                                    acts.push(Act::ReceiveDenoise(uid));
+                                }
+                                if check_row(ui, &t, "Smart Mix Focus", focused)
+                                    .on_hover_text(crate::i18n::tr("While they speak, everyone else ducks. Needs Smart Mix on."))
+                                    .clicked()
+                                {
+                                    acts.push(Act::ReceiveFocus(uid));
+                                }
+                                if !theirs.is_flat() || focused {
+                                    if item_row(ui, &t, None, "Reset Receive Mixer", false).clicked() {
+                                        acts.push(Act::ReceiveReset(uid));
+                                    }
+                                }
                             }
                         }
                         None => {
@@ -1475,6 +1616,78 @@ impl RustCord {
                 }
                 Act::MuteChannel(ch, until) => {
                     self.mute_channel(ch, until);
+                    close = true;
+                }
+                Act::ReceiveLoudness => {
+                    self.voice_ui.prefs.receive_mixer.loudness = !self.voice_ui.prefs.receive_mixer.loudness;
+                    self.receive_mixer_changed(true);
+                }
+                Act::ReceiveSmart => {
+                    self.voice_ui.prefs.receive_mixer.smart = !self.voice_ui.prefs.receive_mixer.smart;
+                    self.receive_mixer_changed(true);
+                }
+                Act::ReceiveEq(uid, band, value, done) => {
+                    let mut theirs = self.voice_ui.prefs.receive_mixer.user(uid.0);
+                    match band {
+                        0 => theirs.bass_db = value,
+                        1 => theirs.mid_db = value,
+                        _ => theirs.treble_db = value,
+                    }
+                    self.voice_ui.prefs.receive_mixer.set_user(uid.0, theirs);
+                    self.receive_mixer_changed(done);
+                }
+                Act::ReceivePan(uid, value, done) => {
+                    let mut theirs = self.voice_ui.prefs.receive_mixer.user(uid.0);
+                    theirs.pan = value / 100.0;
+                    self.voice_ui.prefs.receive_mixer.set_user(uid.0, theirs);
+                    self.receive_mixer_changed(done);
+                }
+                Act::ReceiveDenoise(uid) => {
+                    let mut theirs = self.voice_ui.prefs.receive_mixer.user(uid.0);
+                    theirs.denoise = !theirs.denoise;
+                    self.voice_ui.prefs.receive_mixer.set_user(uid.0, theirs);
+                    self.receive_mixer_changed(true);
+                }
+                Act::ReceiveFocus(uid) => {
+                    let mixer = &mut self.voice_ui.prefs.receive_mixer;
+                    mixer.focus = if mixer.focus == Some(uid.0) { None } else { Some(uid.0) };
+                    // Choosing a focus means Smart Mix, as the row promises.
+                    if mixer.focus.is_some() {
+                        mixer.smart = true;
+                    }
+                    self.receive_mixer_changed(true);
+                }
+                Act::ReceiveReset(uid) => {
+                    let mixer = &mut self.voice_ui.prefs.receive_mixer;
+                    mixer.set_user(uid.0, Default::default());
+                    if mixer.focus == Some(uid.0) {
+                        mixer.focus = None;
+                    }
+                    self.receive_mixer_changed(true);
+                }
+                Act::RoomSnapshotSave => {
+                    if let Some(channel) = call_channel {
+                        // Asked for explicitly: this also un-forgets a room
+                        // whose snapshot was forgotten.
+                        self.voice_ui.prefs.receive_mixer.save_room_forced(channel.0);
+                        self.voice_ui.changed();
+                    }
+                    close = true;
+                }
+                Act::RoomSnapshotRestore => {
+                    if let Some(channel) = call_channel {
+                        if self.voice_ui.prefs.receive_mixer.restore_room(channel.0) {
+                            self.voice_ui.changed();
+                        }
+                    }
+                    close = true;
+                }
+                Act::RoomSnapshotForget => {
+                    if let Some(channel) = call_channel {
+                        if self.voice_ui.prefs.receive_mixer.forget_room(channel.0) {
+                            self.voice_ui.changed();
+                        }
+                    }
                     close = true;
                 }
                 Act::ChannelNotify(ch, n) => {

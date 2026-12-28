@@ -127,6 +127,176 @@ impl CallSoundMixer {
     }
 }
 
+/// One person's receive shaping, as saved: EQ in dB, pan -1..=1, denoise.
+/// The default is flat and centred, and a flat entry is not kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserReceivePrefs {
+    pub bass_db: f32,
+    pub mid_db: f32,
+    pub treble_db: f32,
+    pub pan: f32,
+    pub denoise: bool,
+}
+
+impl UserReceivePrefs {
+    pub fn is_flat(&self) -> bool {
+        *self == Self::default()
+    }
+    fn sane(self) -> Self {
+        let band = |db: f32| if db.is_finite() { db.clamp(-12.0, 12.0) } else { 0.0 };
+        Self {
+            bass_db: band(self.bass_db),
+            mid_db: band(self.mid_db),
+            treble_db: band(self.treble_db),
+            pan: if self.pan.is_finite() { self.pan.clamp(-1.0, 1.0) } else { 0.0 },
+            denoise: self.denoise,
+        }
+    }
+}
+
+/// A room's saved receive mixer: the whole shape of that room, restored
+/// when you join it again.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomMixerSnapshot {
+    pub loudness: bool,
+    pub smart: bool,
+    pub focus: Option<u64>,
+    pub users: HashMap<u64, UserReceivePrefs>,
+}
+
+/// The receive mixer choices, as saved: Auto Loudness and Smart Mix for
+/// the call, EQ / pan / denoise per person, and one snapshot per room
+/// (voice channel or DM call) that is restored on joining it again.
+/// Everything defaults to off/flat, so an old config hears no change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReceiveMixerPrefs {
+    pub loudness: bool,
+    pub smart: bool,
+    /// Smart Mix's chosen focus; `None` follows whoever is speaking.
+    pub focus: Option<u64>,
+    pub users: HashMap<u64, UserReceivePrefs>,
+    /// Snapshots by room (channel) ID.
+    pub rooms: HashMap<u64, RoomMixerSnapshot>,
+    /// Rooms whose snapshot was forgotten on purpose: the automatic
+    /// per-room saving must not recreate it when you leave, until you
+    /// save that room explicitly again.
+    #[serde(default)]
+    pub forgotten_rooms: HashSet<u64>,
+}
+
+impl ReceiveMixerPrefs {
+    /// Someone's shaping (flat while they have none).
+    pub fn user(&self, user: u64) -> UserReceivePrefs {
+        self.users.get(&user).copied().unwrap_or_default().sane()
+    }
+
+    /// Store someone's shaping; flat forgets them.
+    pub fn set_user(&mut self, user: u64, prefs: UserReceivePrefs) {
+        let prefs = prefs.sane();
+        if prefs.is_flat() {
+            self.users.remove(&user);
+        } else {
+            self.users.insert(user, prefs);
+        }
+    }
+
+    /// What to hand the voice engine.
+    pub fn to_voice(&self) -> voice::ReceiveMix {
+        voice::ReceiveMix {
+            loudness: self.loudness,
+            smart: self.smart,
+            focus: self.focus.filter(|user| *user != 0),
+            users: self
+                .users
+                .iter()
+                .map(|(user, prefs)| {
+                    let prefs = prefs.sane();
+                    (
+                        *user,
+                        voice::UserReceiveMix {
+                            eq_db: [prefs.bass_db, prefs.mid_db, prefs.treble_db],
+                            pan: prefs.pan,
+                            denoise: prefs.denoise,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Remember the current shape as `room`'s snapshot. This is the
+    /// automatic saving (on a change, on leaving): a room whose snapshot
+    /// was forgotten stays forgotten.
+    pub fn save_room(&mut self, room: u64) {
+        if room == 0 || self.forgotten_rooms.contains(&room) {
+            return;
+        }
+        self.store_room(room);
+    }
+
+    /// Save `room`'s snapshot because you asked for it, even if it was
+    /// forgotten before: asking again un-forgets it.
+    pub fn save_room_forced(&mut self, room: u64) {
+        if room == 0 {
+            return;
+        }
+        self.forgotten_rooms.remove(&room);
+        self.store_room(room);
+    }
+
+    fn store_room(&mut self, room: u64) {
+        self.rooms.insert(
+            room,
+            RoomMixerSnapshot {
+                loudness: self.loudness,
+                smart: self.smart,
+                focus: self.focus,
+                users: self.users.clone(),
+            },
+        );
+    }
+
+    /// Restore `room`'s snapshot as the current shape. False while the
+    /// room has none (the current shape then carries over, unchanged).
+    pub fn restore_room(&mut self, room: u64) -> bool {
+        let Some(snapshot) = self.rooms.get(&room).cloned() else {
+            return false;
+        };
+        self.loudness = snapshot.loudness;
+        self.smart = snapshot.smart;
+        self.focus = snapshot.focus;
+        self.users = snapshot.users;
+        true
+    }
+
+    pub fn has_room(&self, room: u64) -> bool {
+        self.rooms.contains_key(&room)
+    }
+
+    /// Forget `room`'s snapshot, and keep it forgotten: leaving the room
+    /// (which saves automatically) must not bring it back.
+    pub fn forget_room(&mut self, room: u64) -> bool {
+        if room != 0 {
+            self.forgotten_rooms.insert(room);
+        }
+        self.rooms.remove(&room).is_some()
+    }
+
+    /// How much a call cue is lowered right now: Smart Mix ducks cues
+    /// behind the focus voice, the same -12 dB as everyone else, so a
+    /// join chime never talks over the person you are listening to.
+    pub fn cue_duck(&self, focus_speaking: bool) -> f32 {
+        if self.smart && focus_speaking {
+            voice::RECEIVE_DUCK_GAIN
+        } else {
+            1.0
+        }
+    }
+}
+
 /// What a frame of [`mixer_rows`] did: `changed` while a slider moves
 /// (apply it live), `done` when it is let go or reset (save it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,5 +433,65 @@ mod tests {
         let m: CallSoundMixer = serde_json::from_str(r#"{"default_user_volume":60.0}"#).unwrap();
         assert_eq!(m.default_user_volume, Some(60.0));
         assert_eq!(m.ringtone_volume, None);
+    }
+    #[test]
+    fn room_snapshots_restore_the_whole_shape_per_room() {
+        let mut prefs = ReceiveMixerPrefs {
+            loudness: true,
+            smart: true,
+            focus: Some(7),
+            ..Default::default()
+        };
+        prefs.set_user(7, UserReceivePrefs { bass_db: 6.0, pan: -0.5, ..Default::default() });
+        prefs.set_user(8, UserReceivePrefs { denoise: true, ..Default::default() });
+        prefs.save_room(100);
+        // Another room, shaped differently.
+        prefs.loudness = false;
+        prefs.smart = false;
+        prefs.focus = None;
+        prefs.set_user(7, UserReceivePrefs::default());
+        prefs.set_user(9, UserReceivePrefs { treble_db: -6.0, pan: 1.0, ..Default::default() });
+        prefs.save_room(200);
+        // Back to the first room: its shape returns whole.
+        assert!(prefs.restore_room(100));
+        assert!(prefs.loudness && prefs.smart);
+        assert_eq!(prefs.focus, Some(7));
+        assert_eq!(prefs.user(7).bass_db, 6.0);
+        assert_eq!(prefs.user(7).pan, -0.5);
+        assert!(prefs.user(8).denoise);
+        assert!(prefs.user(9).is_flat(), "the other room's person is gone");
+        // And the second room kept its own.
+        assert!(prefs.restore_room(200));
+        assert!(!prefs.loudness && !prefs.smart && prefs.focus.is_none());
+        assert_eq!(prefs.user(9).pan, 1.0);
+        // A room never saved changes nothing.
+        assert!(!prefs.restore_room(300));
+        assert_eq!(prefs.user(9).pan, 1.0);
+        assert!(prefs.has_room(100) && prefs.forget_room(100) && !prefs.has_room(100));
+        // Flat is forgotten, nonsense is cleaned, cues duck only in Smart Mix.
+        prefs.set_user(9, UserReceivePrefs::default());
+        assert!(!prefs.users.contains_key(&9));
+        prefs.set_user(9, UserReceivePrefs { bass_db: 99.0, pan: f32::NAN, ..Default::default() });
+        assert_eq!(prefs.user(9).bass_db, 12.0);
+        assert_eq!(prefs.user(9).pan, 0.0);
+        let voice = prefs.to_voice();
+        // User 8's denoise rode along into this room's shape too.
+        assert_eq!(voice.users.len(), 2);
+        let nine = voice.users.iter().find(|(user, _)| *user == 9).unwrap();
+        assert_eq!(nine.1.eq_db[0], 12.0);
+        assert_eq!(prefs.cue_duck(true), 1.0, "smart off: cues at full");
+        prefs.smart = true;
+        assert_eq!(prefs.cue_duck(true), voice::RECEIVE_DUCK_GAIN);
+        assert_eq!(prefs.cue_duck(false), 1.0);
+        // Forgotten stays forgotten through the automatic saving on
+        // leaving, until the room is saved explicitly again.
+        prefs.save_room(100);
+        assert!(!prefs.has_room(100), "leaving must not resurrect a forgotten room");
+        assert!(!prefs.restore_room(100));
+        prefs.save_room_forced(100);
+        assert!(prefs.has_room(100));
+        // An old config without any of this reads as off and flat.
+        let old: ReceiveMixerPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(old, ReceiveMixerPrefs::default());
     }
 }

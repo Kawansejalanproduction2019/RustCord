@@ -619,6 +619,9 @@ fn external_plugins(ui: &mut Ui, t: &Theme, rencord: &mut rencord::Rencord) {
                 if entry.name() != entry.id {
                     ui.label(RichText::new(&entry.id).size(12.0).color(t.text_muted));
                 }
+                if entry.bundled() {
+                    ui.label(RichText::new(tr("Bundled with RustCord")).size(12.0).color(t.text_muted));
+                }
                 if entry.enabled() {
                     if Button::secondary("Disable").size(Size::Sm).show(ui, t).clicked() {
                         disable = Some(index);

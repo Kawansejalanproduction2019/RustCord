@@ -95,6 +95,7 @@ pub(crate) mod nitro;
 mod nitro_home;
 mod nitro_settings;
 mod nitro_subscriber;
+pub mod call_sound_mixer;
 pub mod notify_sounds;
 mod gradient;
 mod role_style;

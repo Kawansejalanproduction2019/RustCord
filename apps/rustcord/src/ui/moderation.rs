@@ -179,6 +179,8 @@ enum Pick {
     FriendNickname,
     Look,
     Volume(f32, bool),
+    /// Forget their saved volume: back to the default for a new person.
+    ResetVolume,
     StreamVolume(f32, bool),
     LocalMute,
     SoundboardMute,
@@ -1074,6 +1076,7 @@ impl RustCord {
         let in_my_call = their_voice.is_some() && their_voice == my_call;
         let flags = their_voice.map(|ch| self.store.voice_flags_in(ch, uid)).unwrap_or_default();
         let volume = self.voice_ui.user_volume(uid);
+        let volume_saved = self.voice_ui.prefs.user_volumes.contains_key(&uid.0);
         let stream_volume = self.watched_stream_volume(uid);
         let local_mute = self.voice_ui.locally_muted(uid);
         let soundboard_mute = self.voice_ui.soundboard_muted(uid);
@@ -1133,6 +1136,9 @@ impl RustCord {
                         rows.other_hovered |= eframe::pointer_over(ui, slider);
                         if changed || done {
                             rows.pick = Some(Pick::Volume(v, done));
+                        }
+                        if volume_saved {
+                            rows.item(ui, None, "Reset User Volume", false, Pick::ResetVolume);
                         }
                         if let Some(mut v) = stream_volume {
                             let top = ui.cursor().top();
@@ -1348,6 +1354,12 @@ impl RustCord {
             Pick::FriendNickname => self.open_friend_nickname(uid),
             Pick::Look => self.open_person_look(user),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
+            Pick::ResetVolume => {
+                if super::voice_menu::call_sound_mixer::CallSoundMixer::reset_user_volume(&mut self.voice_ui.prefs.user_volumes, uid.0) {
+                    self.backend.send(crate::backend::Command::VoiceUserVolume { user: uid, volume: self.voice_ui.playback_gain(uid) });
+                    self.voice_ui.changed();
+                }
+            }
             Pick::StreamVolume(v, done) => self.set_watch_volume(uid, v / 100.0, done),
             Pick::LocalMute => self.toggle_local_mute(uid),
             Pick::SoundboardMute => self.toggle_soundboard_mute(uid),

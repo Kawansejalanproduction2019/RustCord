@@ -1428,6 +1428,115 @@ fn menu_separator(ui: &mut Ui, t: &crate::style::Theme) {
     super::ctx_separator(ui, t);
 }
 
+/// The text "Copy Text" copies: the message's own words, then what its
+/// embeds show (provider, author, title, description, fields, footer),
+/// then a forwarded message's words and embeds, each part its own
+/// paragraph. `None` when there is no text at all (a picture, a sticker,
+/// a media-only embed): the caller must not copy, so the clipboard keeps
+/// whatever it already held instead of being emptied in silence.
+pub(super) fn message_copy_text(m: &Message) -> Option<String> {
+    let mut parts = Vec::new();
+    copy_text_parts(m, 0, &mut parts);
+    let text = parts.join("\n\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn push_copy_part(parts: &mut Vec<String>, text: &str) {
+    if !text.trim().is_empty() {
+        parts.push(text.to_string());
+    }
+}
+
+fn copy_text_parts(m: &Message, depth: usize, parts: &mut Vec<String>) {
+    push_copy_part(parts, &m.content);
+    for e in &m.embeds {
+        // A poll result and a gift are drawn as their own cards, not as
+        // embed text (see embeds.rs); copying their data would invent
+        // words nobody saw.
+        if matches!(e.kind.as_deref(), Some("poll_result" | "gift")) {
+            continue;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(provider) = &e.provider {
+            push_copy_part(&mut lines, &provider.name);
+        }
+        if let Some(author) = &e.author {
+            push_copy_part(&mut lines, &author.name);
+        }
+        if let Some(title) = &e.title {
+            push_copy_part(&mut lines, title);
+        }
+        if let Some(description) = &e.description {
+            push_copy_part(&mut lines, description);
+        }
+        for field in &e.fields {
+            // As drawn: the name over its value.
+            let mut field_lines = Vec::new();
+            push_copy_part(&mut field_lines, &field.name);
+            push_copy_part(&mut field_lines, &field.value);
+            if !field_lines.is_empty() {
+                lines.push(field_lines.join("\n"));
+            }
+        }
+        if let Some(footer) = &e.footer {
+            push_copy_part(&mut lines, &footer.text);
+        }
+        // A link preview built from Components V2 pieces: its text
+        // displays are the whole of it.
+        component_copy_text(&e.components, 0, &mut lines);
+        if !lines.is_empty() {
+            parts.push(lines.join("\n"));
+        }
+    }
+    // (The message's own buttons and selects are controls, not its
+    // text, and stay out; only an embed's pieces above are copied.)
+    // Forwarded: the snapshot's words and embeds. (Depth-capped: a
+    // snapshot of a snapshot is not something Discord sends, and a
+    // crafted one must not recurse forever.)
+    if depth < 4 {
+        for snap in &m.message_snapshots {
+            copy_text_parts(&snap.message, depth + 1, parts);
+        }
+    }
+}
+
+/// The visible words of Components V2 pieces: text displays, and the
+/// labels and placeholders of the controls among them.
+fn component_copy_text(components: &[discord::model::Component], depth: usize, parts: &mut Vec<String>) {
+    if depth >= 16 {
+        return;
+    }
+    for c in components {
+        match c.kind {
+            // Text display.
+            10 => {
+                if let Some(content) = &c.content {
+                    push_copy_part(parts, content);
+                }
+            }
+            // Button, and the selects' placeholder.
+            2 => {
+                if let Some(label) = &c.label {
+                    push_copy_part(parts, label);
+                }
+            }
+            3 | 5 | 6 | 7 | 8 => {
+                if let Some(placeholder) = &c.placeholder {
+                    push_copy_part(parts, placeholder);
+                }
+            }
+            _ => {}
+        }
+        component_copy_text(&c.components, depth + 1, parts);
+        if let Some(accessory) = &c.accessory {
+            component_copy_text(std::slice::from_ref(accessory.as_ref()), depth + 1, parts);
+        }
+        if let Some(child) = &c.component {
+            component_copy_text(std::slice::from_ref(child.as_ref()), depth + 1, parts);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum UploadAction {
     /// AnonymiseFileNames: rename this file or keep its name.
@@ -2390,7 +2499,8 @@ impl RustCord {
                         .map(|m| {
                             let mut text = match self.system_line(m) {
                                 Some(line) => system_lines::spoken(&line, &self.author_name(m)),
-                                None => m.content.clone(),
+                                // Embed and forwarded text too, as Copy Text.
+                                None => message_copy_text(m).unwrap_or_default(),
                             };
                             for a in &m.attachments {
                                 if !text.is_empty() {
@@ -7918,6 +8028,10 @@ impl RustCord {
             .map(|(_, _, emoji)| emoji);
         let can_thread = self.can_create_thread(&m);
         let plugin_actions = self.rencord.message_actions(&m);
+        // What Copy Text would copy (embed and forwarded text included);
+        // `None` greys the row out instead of copying nothing over the
+        // clipboard.
+        let copy_text = message_copy_text(&m);
         let speaking = self.is_speaking_message(cm.msg);
         let quick: Vec<String> = self.quick_reactions(4);
         // Bookmarks and reminders, as Discord web offers them: not in a
@@ -8028,7 +8142,7 @@ impl RustCord {
                             }
                             menu_separator(ui, &t);
                         }
-                        if menu_row(ui, &t, icon::COPY, "Copy Text", false, false).clicked() {
+                        if super::ctx_row(ui, &t, Some(icon::COPY), "Copy Text", None, false, copy_text.is_some()).clicked() {
                             choice = Some(Choice::CopyText);
                         }
                         if !m.reactions.is_empty() && menu_row(ui, &t, icon::EMOJI, "View Reactions", false, false).clicked() {
@@ -8233,7 +8347,12 @@ impl RustCord {
                 Choice::Reply => self.start_reply(c, id),
                 Choice::Forward => self.start_forward(c, id),
                 Choice::CreateThread => self.start_thread_from(&m, "Message"),
-                Choice::CopyText => ctx.copy_text(m.content.clone()),
+                Choice::CopyText => match copy_text {
+                    Some(text) => ctx.copy_text(text),
+                    // Nothing to copy: say so, and leave the clipboard as
+                    // it was rather than emptying it in silence.
+                    None => self.toast(crate::i18n::tr("This message has no text to copy."), true),
+                },
                 Choice::Reactions => self.open_reactions(c, id, clicked_emoji.as_ref()),
                 Choice::ClearReactions(emoji) => self.message_confirm = Some((c, id, super::reactions::MessageConfirm::Clear(emoji))),
                 Choice::EndPoll => self.message_confirm = Some((c, id, super::reactions::MessageConfirm::EndPoll)),
@@ -8726,6 +8845,88 @@ impl RustCord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_text_takes_embed_and_forwarded_words() {
+        use discord::model::{Component, Embed, EmbedField, EmbedFooter, EmbedNamed, MessageSnapshot};
+        // Embed-only: no content, everything visible in the card.
+        let embed_only = Message {
+            embeds: vec![Embed {
+                provider: Some(EmbedNamed { name: "Example News".into(), ..Default::default() }),
+                author: Some(EmbedNamed { name: "Ada".into(), ..Default::default() }),
+                title: Some("A headline".into()),
+                description: Some("What happened.".into()),
+                fields: vec![
+                    EmbedField { name: "Where".into(), value: "Here".into(), inline: true },
+                    EmbedField { name: String::new(), value: "Loose value".into(), inline: false },
+                ],
+                footer: Some(EmbedFooter { text: "via Example".into(), ..Default::default() }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            message_copy_text(&embed_only).as_deref(),
+            Some("Example News\nAda\nA headline\nWhat happened.\nWhere\nHere\nLoose value\nvia Example")
+        );
+        // Words plus an embed keep both, a paragraph apart; a second
+        // embed is its own paragraph too.
+        let mixed = Message {
+            content: "look at this".into(),
+            embeds: vec![
+                Embed { title: Some("One".into()), ..Default::default() },
+                Embed { description: Some("Two".into()), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(message_copy_text(&mixed).as_deref(), Some("look at this\n\nOne\n\nTwo"));
+        // Forwarded: the snapshot's words and its embed.
+        let forwarded = Message {
+            message_snapshots: vec![MessageSnapshot {
+                message: Box::new(Message {
+                    content: "original words".into(),
+                    embeds: vec![Embed { title: Some("Original embed".into()), ..Default::default() }],
+                    ..Default::default()
+                }),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(message_copy_text(&forwarded).as_deref(), Some("original words\n\nOriginal embed"));
+        // A Components V2 embed: its text displays are the text.
+        let components = Message {
+            embeds: vec![Embed {
+                components: vec![Component {
+                    kind: 17,
+                    components: vec![Component { kind: 10, content: Some("Shown text".into()), ..Default::default() }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(message_copy_text(&components).as_deref(), Some("Shown text"));
+    }
+
+    #[test]
+    fn copy_text_of_nothing_is_none_so_the_clipboard_survives() {
+        use discord::model::{Embed, EmbedMedia};
+        // The sentinel: no text anywhere is `None`, never `Some("")`,
+        // so the caller leaves the old clipboard contents alone.
+        assert_eq!(message_copy_text(&Message::default()), None);
+        assert_eq!(message_copy_text(&Message { content: "   \n".into(), ..Default::default() }), None);
+        // A media-only embed shows a picture, not words.
+        let picture = Message {
+            embeds: vec![Embed { image: Some(EmbedMedia { url: "https://example.invalid/p.png".into(), ..Default::default() }), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(message_copy_text(&picture), None);
+        // A poll result's data embed is its card, not copyable text.
+        let poll = Message {
+            embeds: vec![Embed { kind: Some("poll_result".into()), title: Some("Results".into()), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(message_copy_text(&poll), None);
+    }
 
     #[test]
     fn compact_rows_keep_their_text_inside_a_narrow_panel() {

@@ -4772,8 +4772,12 @@ impl RustCord {
                 self.voice_ui.changed();
             }
         }
+        if !self.voice_ui.prefs.voice_isolation && !self.voice_ui.prefs.custom_profile {
+            note(ui, t, "Studio is an open microphone: input sensitivity does not apply, everything is sent. Push to Talk and Push to Mute still work.");
+        }
         // The slider is for setting it yourself, as in Discord.
         if !auto {
+          ui.add_enabled_ui(self.voice_ui.prefs.voice_isolation || self.voice_ui.prefs.custom_profile, |ui| {
             let (track, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 24.0), Sense::hover());
             let mut v = self.voice_ui.prefs.input_sensitivity.clamp(-70.0, 0.0) + 70.0;
             let (changed, done) =
@@ -4795,6 +4799,7 @@ impl RustCord {
                 .size(13.0)
                 .color(t.text_muted),
             );
+          });
         }
 
         ui.add_space(16.0);
@@ -4918,6 +4923,36 @@ impl RustCord {
 
         section(ui, t, 4, "Audio Mixer");
         self.audio_mixer(ui, t);
+        {
+            let limit = f32::from(voice::volume_limit());
+            let notification_percent = self.prefs.notification_gain() * 100.0;
+            let edit = super::call_sound_mixer::mixer_rows(ui, t, &mut self.voice_ui.prefs.call_sound_mixer, limit, notification_percent);
+            if edit.changed {
+                self.voice_ui.apply();
+            }
+            if edit.done {
+                self.voice_ui.changed();
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(on) = toggle_row(ui, t, "Attenuation", "Lower other applications while people in the call talk. Their volumes are restored when they stop, when you turn this off, and when the call ends.", self.voice_ui.prefs.app_attenuation) {
+                self.voice_ui.prefs.app_attenuation = on;
+                self.voice_ui.changed();
+            }
+            if self.voice_ui.prefs.app_attenuation {
+                let mut strength = self.voice_ui.prefs.app_attenuation_strength;
+                let (changed, done) = super::voice_menu::slider_row(ui, t, egui::Id::new("settings_app_attenuation"), "Attenuation Strength", &mut strength, 100.0);
+                if changed || done {
+                    self.voice_ui.prefs.app_attenuation_strength = strength.clamp(0.0, 100.0);
+                    if done { self.voice_ui.changed(); } else { self.voice_ui.apply(); }
+                }
+                if let Some(on) = toggle_row(ui, t, "When I speak", "Also lower other applications while you talk, not only while others do.", self.voice_ui.prefs.app_attenuation_when_self) {
+                    self.voice_ui.prefs.app_attenuation_when_self = on;
+                    self.voice_ui.changed();
+                }
+            }
+        }
 
         section(ui, t, 5, "Soundboard");
         self.entrance_sounds_setting(ui, t);

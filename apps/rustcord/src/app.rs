@@ -2397,21 +2397,31 @@ impl RustCord {
             Event::SendCaptcha { msg, challenge } => {
                 log::info!("captcha: Discord wants one for a message to {}", msg.channel_id);
                 // One at a time: a second challenged message fails like before.
-                if let Some(old) = self.captcha.replace(CaptchaPrompt { msg: *msg, friend: None, friend_request: Default::default(), friend_name: None, server: None, profile_save: false, challenge, view: None, rect: None, error: None }) {
+                if let Some(old) = self.captcha.replace(CaptchaPrompt { msg: *msg, friend: None, friend_request: Default::default(), friend_name: None, server: None, profile_save: false, quest_claim: None, challenge, view: None, rect: None, error: None }) {
                     self.send_failed(old.msg.channel_id, &old.msg.nonce);
                 }
             }
             Event::FriendCaptcha { user, challenge, request } => {
                 log::info!("captcha: Discord wants one for a friend request to {user}");
-                if let Some(old) = self.captcha.replace(CaptchaPrompt { msg: Default::default(), friend: Some(user), friend_request: request, friend_name: None, server: None, profile_save: false, challenge, view: None, rect: None, error: None }) {
+                if let Some(old) = self.captcha.replace(CaptchaPrompt { msg: Default::default(), friend: Some(user), friend_request: request, friend_name: None, server: None, profile_save: false, quest_claim: None, challenge, view: None, rect: None, error: None }) {
                     self.send_failed(old.msg.channel_id, &old.msg.nonce);
                 }
             }
             Event::FriendRequestCaptcha { name, note, challenge } => {
                 log::info!("captcha: Discord wants one for a friend request by username");
-                let prompt = CaptchaPrompt { msg: Default::default(), friend: None, friend_request: Default::default(), friend_name: Some((name, note)), server: None, profile_save: false, challenge, view: None, rect: None, error: None };
+                let prompt = CaptchaPrompt { msg: Default::default(), friend: None, friend_request: Default::default(), friend_name: Some((name, note)), server: None, profile_save: false, quest_claim: None, challenge, view: None, rect: None, error: None };
                 if let Some(old) = self.captcha.replace(prompt) {
                     self.send_failed(old.msg.channel_id, &old.msg.nonce);
+                }
+            }
+            Event::QuestClaimCaptcha { quest, sealed, challenge } => {
+                log::info!("captcha: Discord wants one to claim quest {quest}");
+                if self.captcha.is_some() {
+                    // One dialog at a time: this claim waits for a fresh
+                    // click rather than replacing the dialog showing.
+                    self.toast(crate::i18n::tr("Discord asked for a captcha to claim this reward. Finish the captcha already showing, then claim again; the reward stays waiting."), true);
+                } else {
+                    self.captcha = Some(CaptchaPrompt::quest_claim(quest, sealed, challenge));
                 }
             }
             Event::AddServer { request, result, captcha, code } => self.add_server_done(request, result, captcha, code),
@@ -3887,7 +3897,7 @@ impl RustCord {
                 use crate::captcha_view::{Challenge, Service};
                 let (service, sitekey) = if dev == "captcha" { (Service::HCaptcha, "10000000-ffff-ffff-ffff-000000000001") } else { (Service::Turnstile, "1x00000000000000000000AA") };
                 let challenge = Challenge { service, sitekey: sitekey.into(), rqdata: None, rqtoken: None, session_id: None };
-                self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: crate::diagnostics::dev_var("RUSTCORD_DEV_CAPTCHA_FRIEND").is_ok().then_some(Id(1)), friend_request: Default::default(), friend_name: None, server: None, profile_save: false, challenge, view: None, rect: None, error: None });
+                self.captcha = Some(CaptchaPrompt { msg: Default::default(), friend: crate::diagnostics::dev_var("RUSTCORD_DEV_CAPTCHA_FRIEND").is_ok().then_some(Id(1)), friend_request: Default::default(), friend_name: None, server: None, profile_save: false, quest_claim: None, challenge, view: None, rect: None, error: None });
                 return;
             }
             "favorites" => {
@@ -6183,6 +6193,9 @@ pub struct CaptchaPrompt {
     pub server: Option<crate::features::AddServerRequest>,
     /// Set when the challenge was for saving Settings → Profiles.
     pub profile_save: bool,
+    /// Set when the challenge was for claiming a quest reward: the quest,
+    /// and its sealed traffic metadata, so the claim goes again as it was.
+    pub quest_claim: Option<(Id, Option<String>)>,
     pub challenge: crate::captcha_view::Challenge,
     pub view: Option<crate::captcha_view::CaptchaView>,
     /// Where the dialog wants the widget (set by the dialog each frame).
@@ -6191,11 +6204,20 @@ pub struct CaptchaPrompt {
 }
 
 impl CaptchaPrompt {
-    /// Where on discord.com to do what the captcha is for instead, if it is
-    /// something Discord has locked accounts right after (#643, #679): a
-    /// friend request or a join.
+    /// The dialog for a quest claim Discord challenged: solving it sends
+    /// the same claim again with the person's answer.
+    pub fn quest_claim(quest: Id, sealed: Option<String>, challenge: crate::captcha_view::Challenge) -> Self {
+        Self { msg: Default::default(), friend: None, friend_request: Default::default(), friend_name: None, server: None, profile_save: false, quest_claim: Some((quest, sealed)), challenge, view: None, rect: None, error: None }
+    }
+
+    /// Where on discord.com to do what the captcha is for instead: a friend
+    /// request or a join (something Discord has locked accounts right after,
+    /// #643, #679), or claiming this quest's reward on its own page.
     fn elsewhere(&self) -> Option<String> {
         use crate::features::AddServerRequest;
+        if let Some((quest, _)) = &self.quest_claim {
+            return Some(format!("https://discord.com/quests/{quest}"));
+        }
         let invite = match &self.server {
             Some(AddServerRequest::Join { code, .. }) => Some(code),
             Some(AddServerRequest::Accept { key, .. }) => Some(key),
@@ -6207,6 +6229,22 @@ impl CaptchaPrompt {
             (_, _, Some(_)) => Some("https://discord.com/channels/@me".into()),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod captcha_prompt_tests {
+    use super::CaptchaPrompt;
+    use crate::captcha_view::{Challenge, Service};
+    use discord::model::Id;
+
+    #[test]
+    fn a_quest_claim_prompt_carries_the_claim_and_its_fallback_page() {
+        let challenge = Challenge { service: Service::HCaptcha, sitekey: "sitekey".into(), rqdata: None, rqtoken: Some("tok".into()), session_id: Some("sess".into()) };
+        let prompt = CaptchaPrompt::quest_claim(Id(42), Some("sealed".into()), challenge);
+        assert_eq!(prompt.quest_claim, Some((Id(42), Some("sealed".to_string()))));
+        assert!(!prompt.profile_save && prompt.friend.is_none() && prompt.server.is_none());
+        assert_eq!(prompt.elsewhere().as_deref(), Some("https://discord.com/quests/42"));
     }
 }
 
@@ -6236,6 +6274,7 @@ impl RustCord {
         let mut widget = None;
         let error = self.captcha.as_ref().and_then(|c| c.error.clone());
         let elsewhere = self.captcha.as_ref().and_then(CaptchaPrompt::elsewhere);
+        let quest_claim = self.captcha.as_ref().is_some_and(|c| c.quest_claim.is_some());
         egui::Area::new(egui::Id::new("captcha_dim")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
             ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(170));
@@ -6249,7 +6288,11 @@ impl RustCord {
             let mut top = 84.0;
             // (A low window keeps its room for the captcha: the button alone has to do.)
             if elsewhere.is_some() && size.y >= 560.0 {
-                let text = crate::i18n::tr("Discord has signed accounts out right after this step in RustCord. Doing it in Discord's own app is safer.").to_string();
+                let text = if quest_claim {
+                    crate::i18n::tr("Solving it here sends the claim again. You can also claim this reward on discord.com instead.").to_string()
+                } else {
+                    crate::i18n::tr("Discord has signed accounts out right after this step in RustCord. Doing it in Discord's own app is safer.").to_string()
+                };
                 let note = ui.painter().layout(text, egui::FontId::proportional(14.0), t.text_normal, size.x - 56.0);
                 let around = egui::Rect::from_min_size(dialog.min + egui::vec2(16.0, top), egui::vec2(size.x - 32.0, note.size().y + 16.0));
                 ui.painter().rect_filled(around, 8.0, crate::style::rgba(253, 184, 51, 40));
@@ -6319,6 +6362,10 @@ impl RustCord {
                 return;
             }
             let answer = discord::model::CaptchaAnswer { key, rqtoken: prompt.challenge.rqtoken.clone(), session_id: prompt.challenge.session_id.clone() };
+            if let Some((quest, sealed)) = prompt.quest_claim.take() {
+                self.backend.send(Command::ClaimQuest { quest, sealed, captcha: Some(answer), captcha_solved: true });
+                return;
+            }
             if prompt.profile_save {
                 self.profile_save_solved(answer);
                 return;
@@ -6351,7 +6398,9 @@ impl RustCord {
         } else if cancel {
             if let Some(prompt) = self.captcha.take() {
                 log::info!("captcha: cancelled");
-                if prompt.profile_save {
+                if prompt.quest_claim.is_some() {
+                    self.toast(crate::i18n::tr("Quest claim cancelled; the reward stays waiting."), false);
+                } else if prompt.profile_save {
                     self.profile_save_cancelled();
                 } else if let Some(request) = &prompt.server {
                     if let crate::features::AddServerRequest::Accept { key, .. } = request {

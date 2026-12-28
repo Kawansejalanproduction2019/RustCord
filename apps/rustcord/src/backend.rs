@@ -182,7 +182,10 @@ pub enum Command {
     /// Accept a quest (with its sealed traffic metadata), then refresh.
     EnrollQuest { quest: Id, sealed: Option<String> },
     /// Claim a finished quest's reward (the person's own click), then refresh.
-    ClaimQuest { quest: Id, sealed: Option<String> },
+    /// `captcha` is the answer the person solved in the dialog, and
+    /// `captcha_solved` marks that retry: a second demand is reported, not
+    /// dialogued again, so claiming cannot loop on captchas.
+    ClaimQuest { quest: Id, sealed: Option<String>, captcha: Option<discord::model::CaptchaAnswer>, captcha_solved: bool },
     FetchShop,
     /// Ask the gateway to put you in (or take you out of: `channel` None) a
     /// voice channel: op 4.
@@ -370,6 +373,10 @@ pub enum Event {
     GuildSettingsSaved { guild: Id, error: Option<String> },
     /// Discord wants a captcha solved before it takes this message.
     SendCaptcha { msg: Box<discord::model::OutgoingMessage>, challenge: crate::captcha_view::Challenge },
+    /// Discord wants a captcha solved before it pays this quest's reward:
+    /// the app opens the captcha dialog for it, then claims again with the
+    /// person's answer (once; a second demand is an honest error instead).
+    QuestClaimCaptcha { quest: Id, sealed: Option<String>, challenge: crate::captcha_view::Challenge },
     /// "Add a Server" answered: the server's ID, or why not (with the
     /// captcha Discord wants solved first, if that's why).
     /// `code`: Discord's error code, when it refused.
@@ -1542,10 +1549,10 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                     }
                 });
             }
-            Command::ClaimQuest { quest, sealed } => {
+            Command::ClaimQuest { quest, sealed, captcha, captcha_solved } => {
                 let (http, em) = (http.clone(), em.clone());
                 tokio::spawn(async move {
-                    match http.claim_quest_reward(quest, sealed.as_deref()).await {
+                    match http.claim_quest_reward(quest, sealed.as_deref(), captcha.as_ref()).await {
                         Ok(()) => {
                             em.emit(Event::Notice(crate::i18n::tr("Reward claimed.").into()));
                             let (quests, orbs) = tokio::join!(http.quests(), http.orb_balance());
@@ -1553,13 +1560,22 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                         }
                         Err(e) => {
                             let error = format!("{e:#}");
-                            // A captcha demand can't be answered on this
-                            // path: say so and point at Discord itself,
-                            // instead of showing the raw refusal.
-                            if rencord::plugins::quest_helper::claim_error_is_captcha(&error) {
-                                em.emit(Event::Error(crate::i18n::tr("Discord asked for a captcha to claim this reward, which RustCord can't answer here. Claim it in Discord itself; the reward stays waiting.").into()));
-                            } else {
-                                em.emit(Event::Error(crate::i18n::trf("Couldn't claim the reward: {e}", &[("e", &error)])));
+                            match claim_captcha_action(&error, captcha_solved) {
+                                // The person solves it in the dialog, as in
+                                // Discord itself; the claim then goes again
+                                // with their answer, once.
+                                ClaimCaptchaAction::Prompt(challenge) => {
+                                    em.emit(Event::QuestClaimCaptcha { quest, sealed, challenge });
+                                }
+                                // Already solved once, or a challenge kind
+                                // the dialog cannot show: say so honestly
+                                // and point at Discord itself.
+                                ClaimCaptchaAction::Fallback => {
+                                    em.emit(Event::Error(crate::i18n::tr("Discord asked for a captcha to claim this reward that RustCord can't finish here. Claim it in Discord itself; the reward stays waiting.").into()));
+                                }
+                                ClaimCaptchaAction::Other => {
+                                    em.emit(Event::Error(crate::i18n::trf("Couldn't claim the reward: {e}", &[("e", &error)])));
+                                }
                             }
                         }
                     }
@@ -2940,9 +2956,38 @@ async fn account_request(http: &Http, method: reqwest::Method, path: &str, body:
     Err(Http::error_message(&v))
 }
 
+
+/// What a refused quest claim asks for next.
+#[derive(Debug, PartialEq)]
+enum ClaimCaptchaAction {
+    /// Open the captcha dialog with this challenge.
+    Prompt(crate::captcha_view::Challenge),
+    /// A captcha RustCord cannot (or must not again) dialogue: the honest
+    /// fallback message, claiming in Discord itself.
+    Fallback,
+    /// Not a captcha demand at all.
+    Other,
+}
+
+/// One solve per claim: the first showable challenge opens the dialog; a
+/// demand after that solve, or one the dialog cannot show (reCAPTCHA),
+/// falls back instead of looping dialogs.
+fn claim_captcha_action(error: &str, captcha_solved: bool) -> ClaimCaptchaAction {
+    if !captcha_solved {
+        if let Some(challenge) = crate::captcha_view::Challenge::from_error(error) {
+            return ClaimCaptchaAction::Prompt(challenge);
+        }
+    }
+    if rencord::plugins::quest_helper::claim_error_is_captcha(error) {
+        ClaimCaptchaAction::Fallback
+    } else {
+        ClaimCaptchaAction::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{new_ack_session, not_a_theme, AckQueue};
+    use super::{claim_captcha_action, new_ack_session, not_a_theme, AckQueue, ClaimCaptchaAction};
     use reqwest::StatusCode;
 
     #[test]
@@ -3017,5 +3062,26 @@ mod tests {
         assert_eq!(not_a_theme(StatusCode::OK, b"\xEF\xBB\xBF/* a comment */ .x{}"), None);
         assert_eq!(not_a_theme(StatusCode::OK, b"<!-- .x{color:red} -->"), None);
         assert_eq!(not_a_theme(StatusCode::OK, b""), None);
+    }
+
+    #[test]
+    fn a_claim_captcha_opens_the_dialog_once_and_never_loops() {
+        let demand = r#"Discord returned 400: {"captcha_key":["captcha-required"],"captcha_sitekey":"a9b5fb07-92ff-493f-86fe-352a2803b3df","captcha_service":"hcaptcha","captcha_session_id":"sess","captcha_rqtoken":"tok"}"#;
+        // First demand: the challenge is read out of the claim error.
+        match claim_captcha_action(demand, false) {
+            ClaimCaptchaAction::Prompt(challenge) => {
+                assert_eq!(challenge.sitekey, "a9b5fb07-92ff-493f-86fe-352a2803b3df");
+                assert_eq!((challenge.rqtoken.as_deref(), challenge.session_id.as_deref()), (Some("tok"), Some("sess")));
+            }
+            other => panic!("expected a prompt, got {other:?}"),
+        }
+        // The same demand after one solve falls back, never a second dialog.
+        assert_eq!(claim_captcha_action(demand, true), ClaimCaptchaAction::Fallback);
+        // A challenge kind the dialog cannot show falls back at once.
+        let recaptcha = r#"x {"captcha_key":["captcha-required"],"captcha_sitekey":"abc","captcha_service":"recaptcha"}"#;
+        assert_eq!(claim_captcha_action(recaptcha, false), ClaimCaptchaAction::Fallback);
+        // Anything else is an ordinary claim failure.
+        assert_eq!(claim_captcha_action("Discord returned 500: Internal Server Error", false), ClaimCaptchaAction::Other);
+        assert_eq!(claim_captcha_action("Discord returned 500: Internal Server Error", true), ClaimCaptchaAction::Other);
     }
 }

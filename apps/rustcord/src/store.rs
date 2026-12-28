@@ -522,6 +522,11 @@ pub struct Store {
     /// Mute / deafen / stream flags of everyone in voice, by (channel, user):
     /// see [`Self::voice_flags_in`].
     pub voice_flags: HashMap<(Id, Id), VoiceFlags>,
+    /// When each person was first seen in a voice channel, by (channel,
+    /// user), for the elapsed time beside their name. First seen, not
+    /// joined: Discord sends no join time, so someone already there when
+    /// RustCord connects counts from then.
+    pub voice_since: HashMap<(Id, Id), Instant>,
     /// Live Stages, by their stage channel (Discord's StageInstanceStore).
     pub stage_instances: HashMap<Id, StageInstance>,
     /// You as a member of each server: rules screening, join time, flags.
@@ -1001,6 +1006,7 @@ impl Store {
         self.voice.clear();
         self.voice_at.clear();
         self.voice_flags.clear();
+        self.voice_since.clear();
         self.stage_instances.clear();
         if let Some(guilds) = d["guilds"].as_array() {
             for g in guilds {
@@ -1420,6 +1426,7 @@ impl Store {
         self.voice.remove(&id);
         self.voice_at.retain(|_, ch| *ch != id);
         self.voice_flags.retain(|(ch, _), _| *ch != id);
+        self.voice_since.retain(|(ch, _), _| *ch != id);
     }
 
     /// THREAD_LIST_SYNC: the active threads of a server (or of the channels
@@ -2790,6 +2797,7 @@ impl Store {
             if !list.contains(&user) {
                 list.push(user);
             }
+            self.voice_since.entry((ch, user)).or_insert_with(Instant::now);
             let flag = |k: &str| v[k].as_bool().unwrap_or(false);
             self.voice_flags.insert(
                 (ch, user),
@@ -2967,6 +2975,12 @@ impl Store {
             }
         }
         self.voice_flags.remove(&(channel, user));
+        self.voice_since.remove(&(channel, user));
+    }
+
+    /// How long `user` has been seen in `channel`, in seconds.
+    pub fn voice_elapsed_secs(&self, channel: Id, user: Id) -> Option<u64> {
+        self.voice_since.get(&(channel, user)).map(|at| at.elapsed().as_secs())
     }
 
     /// Mute / deafen / stream / camera flags of `user` in `channel` (all off
@@ -4299,6 +4313,24 @@ mod tests {
         // And the other one, in a passive update.
         store.passive_update(&json!({ "guild_id": "500", "removed_voice_states": ["7"] }));
         assert!(store.voice.is_empty() && store.voice_flags.is_empty());
+    }
+
+    /// The voice list's elapsed time counts from first seen in that
+    /// channel: flag updates keep it, leaving clears it, moving resets it.
+    #[test]
+    fn voice_elapsed_counts_from_first_seen() {
+        let mut store = Store::default();
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11" }));
+        let first = store.voice_since[&(Id(11), Id(7))];
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
+        assert_eq!(store.voice_since[&(Id(11), Id(7))], first);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), Some(0));
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "12" }));
+        assert!(!store.voice_since.contains_key(&(Id(11), Id(7))));
+        assert!(store.voice_since.contains_key(&(Id(12), Id(7))));
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": null }));
+        assert!(store.voice_since.is_empty());
+        assert_eq!(store.voice_elapsed_secs(Id(12), Id(7)), None);
     }
 
     /// A Stage's voice states read as Discord web reads them, and its

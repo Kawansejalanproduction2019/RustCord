@@ -47,7 +47,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Voice timers tell the truth.", "Timers read Discord connected_at, so people already in a voice channel show their real elapsed time at once, with the channel timer beside its name."),
+                ("Voice timers tell the truth.", "Timers read Discord connected_at, so people already in voice show their real elapsed time at once."),
             ],
         },
     ],

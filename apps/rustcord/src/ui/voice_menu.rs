@@ -414,6 +414,13 @@ pub fn slider_fill(value: f32, min: f32, max: f32) -> (f32, f32) {
     }
 }
 
+fn set_slider(value: &mut f32, next: f32, changed: &mut bool) {
+    if (next - *value).abs() > f32::EPSILON {
+        *value = next;
+        *changed = true;
+    }
+}
+
 /// Discord's slider over any range: 4 px visible track, accent fill, white
 /// 16 px grabber, value bubble while hovered, dragged or focused. Click,
 /// drag and (while focused) arrow / Home / End / Page keys move it by
@@ -441,16 +448,10 @@ pub fn paint_slider_range(
     // The grabber travels 5 px short of each end, like Discord's.
     let travel = track.shrink2(vec2(5.0, 0.0));
     let mut changed = false;
-    let mut set = |next: f32, changed: &mut bool| {
-        if (next - *value).abs() > f32::EPSILON {
-            *value = next;
-            *changed = true;
-        }
-    };
     if enabled && (resp.is_pointer_button_down_on() || resp.clicked()) {
         if let Some(p) = ui.ctx().pointer_interact_pos() {
             let fraction = (p.x - travel.left()) / travel.width().max(1.0);
-            set(slider_value_at(fraction, min, max, step), &mut changed);
+            set_slider(value, slider_value_at(fraction, min, max, step), &mut changed);
         }
     }
     if enabled && resp.has_focus() {
@@ -472,11 +473,12 @@ pub fn paint_slider_range(
             delta
         });
         if delta != 0.0 {
-            set(slider_stepped(*value, delta, min, max, step), &mut changed);
+            let stepped = slider_stepped(*value, delta, min, max, step);
+            set_slider(value, stepped, &mut changed);
         } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
-            set(min, &mut changed);
+            set_slider(value, min, &mut changed);
         } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
-            set(max, &mut changed);
+            set_slider(value, max, &mut changed);
         }
     }
     if changed {
@@ -525,7 +527,7 @@ pub fn paint_slider_range(
         tip.galley(bubble.center() - g.size() / 2.0, g, Color32::WHITE);
     }
     let spoken = if label.is_empty() { text(shown) } else { format!("{label}: {}", text(shown)) };
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, enabled, spoken));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, enabled, spoken.clone()));
     (changed, resp.drag_stopped() || resp.clicked())
 }
 

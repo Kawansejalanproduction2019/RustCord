@@ -1355,7 +1355,7 @@ impl RustCord {
             Pick::Look => self.open_person_look(user),
             Pick::Volume(v, done) => self.set_user_volume(uid, v, done),
             Pick::ResetVolume => {
-                if super::voice_menu::call_sound_mixer::CallSoundMixer::reset_user_volume(&mut self.voice_ui.prefs.user_volumes, uid.0) {
+                if crate::ui::call_sound_mixer::CallSoundMixer::reset_user_volume(&mut self.voice_ui.prefs.user_volumes, uid.0) {
                     self.backend.send(crate::backend::Command::VoiceUserVolume { user: uid, volume: self.voice_ui.playback_gain(uid) });
                     self.voice_ui.changed();
                 }

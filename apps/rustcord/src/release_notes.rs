@@ -32,23 +32,23 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.10",
+    version: "0.4.62-fork.11",
     date: (2026, 12, 29),
     sections: &[
         Section {
             kind: Kind::New,
             changes: &[
-                ("Attenuation for other apps.", "On Windows, other applications can lower while people in the call talk, then restore."),
-                ("Default User Volume and call sounds.", "New people start at your chosen volume; ringtone and call cues have their own sliders."),
+                ("Receive mixer.", "People are levelled automatically, with EQ, pan, focus mix and per-person denoise."),
+                ("Record audio.", "Record yourself, the room, or each person separately, only when you start it."),
+                ("Meeting transcript.", "Chosen speakers are noted with timestamps; summaries are marked as machine-made."),
+                ("Harmonizer and ambience scenes.", "Sing in harmony, or mix rain, cafe and lo-fi under your voice."),
             ],
         },
         Section {
-            kind: Kind::Fixed,
+            kind: Kind::Improved,
             changes: &[
-                ("Echo tail and loud Voice Isolation.", "The wind-like tail after you stop talking is ducked, and loud speech no longer crackles."),
-                ("Studio is an open microphone.", "Studio bypasses input sensitivity in calls and the mic test; push-to-talk still wins."),
-                ("Copy Text copies embeds.", "Embed and forwarded text copies properly, and empty copies no longer fail silently."),
-                ("Go Live audio failures warn you.", "If stream audio cannot be captured, RustCord says so and offers retry or continue."),
+                ("Translation with a privacy gate.", "Nothing is sent to a translation service until you opt in by name."),
+                ("FakeNitro stickers, lightly adjusted.", "What already worked stays; limits are stated plainly."),
             ],
         },
     ],

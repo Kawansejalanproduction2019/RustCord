@@ -277,6 +277,34 @@ impl RustCord {
         self.current_guild.is_some() && self.current_channel.and_then(|c| self.store.channels.get(&c)).is_some_and(|c| discord::model::channel_kind::is_voice(c.kind))
     }
 
+    /// MeetingTranscript's panel over the call's left side, while the
+    /// plugin is on: the recording indicator and controls stay visible in
+    /// the call, scrollable when the transcript grows.
+    fn record_overlay(&mut self, ui: &mut Ui, t: &Theme, area: Rect) {
+        if !self.record_plugin_on() {
+            return;
+        }
+        let panel_w = 360.0f32.min(area.width() - 32.0);
+        if panel_w < 260.0 || area.height() < 160.0 {
+            return;
+        }
+        let panel = Rect::from_min_max(area.min + vec2(16.0, 16.0), pos2(area.left() + 16.0 + panel_w, area.bottom() - 16.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(panel).layout(egui::Layout::top_down(egui::Align::Min)));
+        egui::Frame::none()
+            .fill(t.bg_floating)
+            .rounding(8.0)
+            .inner_margin(egui::Margin::same(12.0))
+            .show(&mut child, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("record_panel_scroll")
+                    .max_height(panel.height() - 24.0)
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w - 24.0);
+                        self.record_panel_ui(ui, t);
+                    });
+            });
+    }
+
     /// The main area for a voice channel (see the module docs).
     pub fn call_view_ui(&mut self, ui: &mut Ui, channel: Id) {
         let t = self.theme.clone();
@@ -419,6 +447,10 @@ impl RustCord {
             if grip.drag_stopped() {
                 self.save_prefs();
             }
+        }
+        if in_call {
+            let area = Rect::from_min_max(pos2(full.left(), header.bottom()), pos2(main_right, bar.top()));
+            self.record_overlay(base, &t, area);
         }
         if invite {
             self.open_invite(channel);
@@ -1672,6 +1704,9 @@ impl RustCord {
             } else if let Some((user, at)) = open {
                 self.open_profile(user, None, at + vec2(12.0, 0.0));
             }
+        }
+        if in_call {
+            self.record_overlay(ui, &t, stage);
         }
         let bar = Rect::from_min_max(pos2(area.left(), area.bottom() - bar_h), area.max);
         if in_call {

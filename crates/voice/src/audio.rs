@@ -188,7 +188,11 @@ impl Audio {
         });
         let worker_gate = gate.clone();
         let (sounds, player) = crate::mic_sound::channel();
-        let name = if loopback { "rustcord-mic-test" } else { "rustcord-voice-audio" };
+        let name = if loopback {
+            "rustcord-mic-test"
+        } else {
+            "rustcord-voice-audio"
+        };
         let thread = std::thread::Builder::new()
             .name(name.into())
             .spawn(move || worker(&worker_gate, &capture, &playback, loopback, player, fail))
@@ -238,6 +242,16 @@ impl Audio {
     /// Queue live application audio (mono 48 kHz, volume applied) for the outgoing voice.
     /// While the call isn't capturing (not ready, muted or deafened) the samples are dropped
     /// rather than queued stale. Returns how many samples were queued.
+    /// Set the scene ambience mixed into the outgoing voice (MicSoundboard):
+    /// scene id (`mic_sound::SCENE_*`, 0 = off), its volume in percent
+    /// (0..=100) and whether it ducks while you speak. Forwarded to the
+    /// worker through the same ring as mic sounds; repeats are free.
+    pub fn set_scene_ambience(&self, scene: u8, volume_percent: u8, duck: bool) -> bool {
+        self.sounds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .set_scene(scene, volume_percent, duck)
+    }
     pub fn push_mic_samples(&self, samples: &[f32]) -> usize {
         if samples.is_empty() || !self.gate.capture() {
             return 0;
@@ -376,7 +390,9 @@ fn worker(
             if gate.played_revision.load(Ordering::Acquire) != revision {
                 skip += 1;
             }
-            log::warn!("voice audio: speaker stream failed; reopening (attempt {recovery_attempts})");
+            log::warn!(
+                "voice audio: speaker stream failed; reopening (attempt {recovery_attempts})"
+            );
             gate.revision.fetch_add(1, Ordering::AcqRel);
             streams = None;
             if recovery_attempts >= MAX_RECOVERY_ATTEMPTS {
@@ -422,7 +438,10 @@ fn worker(
                     }
                     if open_error != Some(error) {
                         open_error = Some(error);
-                        log::warn!("voice audio: could not open audio devices: {error} ({}); retrying", speaker_format());
+                        log::warn!(
+                            "voice audio: could not open audio devices: {error} ({}); retrying",
+                            speaker_format()
+                        );
                     }
                     // A call that never played reports the failure. Either way it waits
                     // for the device instead of losing the channel.
@@ -449,8 +468,13 @@ fn worker(
         };
         settled |= gate.played_revision.load(Ordering::Acquire) == revision;
         // A driver can stop calling back after sleep without ever reporting an error.
-        if active.output_activity.stalled(gate, Instant::now(), &mut stalls) {
-            log::warn!("voice audio: the speakers ask for no audio; reopening them (attempt {stalls})");
+        if active
+            .output_activity
+            .stalled(gate, Instant::now(), &mut stalls)
+        {
+            log::warn!(
+                "voice audio: the speakers ask for no audio; reopening them (attempt {stalls})"
+            );
             if gate.played_revision.load(Ordering::Acquire) != revision {
                 skip += 1;
             }
@@ -561,14 +585,22 @@ fn worker(
                 CALL_INPUT_LEVEL.store(level.to_bits(), Ordering::Relaxed);
             }
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
-            let raw = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
+            let raw = if loopback {
+                crate::settings::send_threshold_db()
+            } else {
+                crate::settings::call_threshold_db()
+            };
             // Push to Talk / Push to Mute (i16::MIN / i16::MAX) always win. Studio
             // (Voice Isolation off) is an open microphone: no sensitivity gate, in
             // the mic test too. With Voice Isolation, only speech opens the gate:
             // above the input sensitivity, or above the gate's floor (-80) with
             // automatic sensitivity. See `settings::gate_threshold_db`.
             let ptt = !loopback && matches!(raw, i16::MIN | i16::MAX);
-            let speech = if ptt { None } else { processing.isolation_speech() };
+            let speech = if ptt {
+                None
+            } else {
+                processing.isolation_speech()
+            };
             let threshold = crate::settings::gate_threshold_db(loopback, raw, raised, speech);
             // A soundboard sound for the call (MicSoundboard) is added here: after the
             // processing and the microphone volume, so noise suppression can't take it out;
@@ -619,7 +651,11 @@ struct SpeakerActivity {
 impl SpeakerActivity {
     fn new(gate: &Gate) -> Self {
         let now = Instant::now();
-        Self { count: gate.output_callbacks.load(Ordering::Relaxed), opened: now, last: now }
+        Self {
+            count: gate.output_callbacks.load(Ordering::Relaxed),
+            opened: now,
+            last: now,
+        }
     }
 
     /// Whether speakers that ask for no sound are to be opened again: after 5 s. That
@@ -660,7 +696,9 @@ fn speakers_that_never_play_are_reopened_less_and_less_often() {
         .map(|_| {
             let mut activity = SpeakerActivity::new(&gate);
             let start = activity.opened;
-            (1..).find(|s| activity.stalled(&gate, start + Duration::from_secs(*s), &mut tries)).unwrap()
+            (1..)
+                .find(|s| activity.stalled(&gate, start + Duration::from_secs(*s), &mut tries))
+                .unwrap()
         })
         .collect();
     assert_eq!(waits, [5, 10, 20, 40, 80, 160, 320, 640, 640]);
@@ -822,19 +860,28 @@ impl Streams {
             match chosen.map(|device| build_output(&device, gate, revision, skip)) {
                 Some(Ok(output)) => (output, output_wanted),
                 Some(Err(_)) => (build_output(&default()?, gate, revision, skip)?, None),
-                None => (build_output(&default()?, gate, revision, skip)?, output_wanted),
+                None => (
+                    build_output(&default()?, gate, revision, skip)?,
+                    output_wanted,
+                ),
             };
         // A missing or failing microphone keeps the call listen-only and is retried.
-        let (input_stream, input_read, input_id, input_error) =
-            match open_input_stream(&host, &mut input_wanted, gate, revision) {
-                Ok((stream, read, id)) => (Some(stream), read, id, None),
-                Err(error) => {
-                    log::warn!("voice audio: microphone unavailable ({error}); listen-only, retrying every 2 s");
-                    gate.input_failed_revision
-                        .fetch_max(revision, Ordering::AcqRel);
-                    (None, rtrb::RingBuffer::new(QUEUE).1, None, Some(error))
-                }
-            };
+        let (input_stream, input_read, input_id, input_error) = match open_input_stream(
+            &host,
+            &mut input_wanted,
+            gate,
+            revision,
+        ) {
+            Ok((stream, read, id)) => (Some(stream), read, id, None),
+            Err(error) => {
+                log::warn!(
+                    "voice audio: microphone unavailable ({error}); listen-only, retrying every 2 s"
+                );
+                gate.input_failed_revision
+                    .fetch_max(revision, Ordering::AcqRel);
+                (None, rtrb::RingBuffer::new(QUEUE).1, None, Some(error))
+            }
+        };
         if !gate.ready.load(Ordering::Acquire)
             || gate.stopped.load(Ordering::Acquire)
             || gate.revision.load(Ordering::Acquire) != revision
@@ -1053,7 +1100,10 @@ fn open_input_stream(
     gate: &Arc<Gate>,
     revision: u64,
 ) -> Result<(cpal::Stream, rtrb::Consumer<Frame>, Option<String>), &'static str> {
-    if let Some(device) = wanted.as_deref().and_then(|id| chosen_device(host, id, true)) {
+    if let Some(device) = wanted
+        .as_deref()
+        .and_then(|id| chosen_device(host, id, true))
+    {
         match open_input_on(&device, gate, revision) {
             Ok(opened) => return Ok(opened),
             Err(_) => *wanted = None,
@@ -1107,7 +1157,8 @@ fn open_input_on(
     );
     Ok((stream, input_read, input_id))
 }
-pub(crate) fn input_config(device: &cpal::Device,
+pub(crate) fn input_config(
+    device: &cpal::Device,
 ) -> Result<cpal::SupportedStreamConfig, &'static str> {
     let supported: Vec<_> = device
         .supported_input_configs()
@@ -1177,7 +1228,11 @@ fn select_output_configs<I: Iterator<Item = cpal::SupportedStreamConfigRange>>(
             cpal::SupportedBufferSize::Unknown,
             cpal::SampleFormat::F32,
         );
-        return Ok(default().and_then(checked).into_iter().chain([stereo]).collect());
+        return Ok(default()
+            .and_then(checked)
+            .into_iter()
+            .chain([stereo])
+            .collect());
     }
     supported()?
         .take(64)
@@ -1364,7 +1419,11 @@ impl Capture {
             media_generation: 0,
             downmix: crate::mic::Downmix::new(channels, rate),
             resampler: crate::mic::Resampler::new(rate),
-            framer: Framer { frame: [0.0; 960], index: 0, output, overrun: false ,
+            framer: Framer {
+                frame: [0.0; 960],
+                index: 0,
+                output,
+                overrun: false,
             },
         }
     }
@@ -1480,7 +1539,8 @@ impl Playback {
             self.at_once = std::mem::take(&mut self.earlier) + request;
             // The largest of the last 2 to 4 seconds: one late wake-up does not count forever.
             self.largest[0] = self.largest[0].max(self.at_once);
-            self.cushion = (self.largest[0].max(self.largest[1]).div_ceil(960) + 1).clamp(CUSHION, CUSHION_MAX);
+            self.cushion = (self.largest[0].max(self.largest[1]).div_ceil(960) + 1)
+                .clamp(CUSHION, CUSHION_MAX);
             self.measured += request;
             if self.measured >= 96_000 {
                 self.measured = 0;
@@ -1503,7 +1563,9 @@ impl Playback {
     /// a while, which empties the queue like one large request.
     fn asked(&mut self, samples: usize, now: Instant) {
         let length = samples as f64 * self.step / 48_000.0;
-        let again = self.asked_at.is_some_and(|at| now.duration_since(at).as_secs_f64() < length / 4.0);
+        let again = self
+            .asked_at
+            .is_some_and(|at| now.duration_since(at).as_secs_f64() < length / 4.0);
         self.earlier = if again { self.at_once } else { 0 };
         self.asked_at = Some(now);
     }
@@ -1585,7 +1647,10 @@ impl Playback {
         let mut frame = self.input.pop().unwrap_or([[0.0; 2]; 960]);
         loop {
             let waiting = self.input.slots();
-            let quiet = frame.as_flattened().iter().all(|sample| sample.abs() < 0.004);
+            let quiet = frame
+                .as_flattened()
+                .iter()
+                .all(|sample| sample.abs() < 0.004);
             if waiting < TRIM_QUIET + self.cushion - CUSHION || (waiting < TRIM_ALWAYS && !quiet) {
                 break;
             }
@@ -1625,7 +1690,8 @@ impl Playback {
         }
         let phase = self.phase as f32;
         let value = std::array::from_fn(|side| {
-            self.previous[side] + (self.next[side] - self.previous[side]) * phase});
+            self.previous[side] + (self.next[side] - self.previous[side]) * phase
+        });
         self.phase += self.step;
         value
     }
@@ -1670,7 +1736,10 @@ mod tests {
         gate.deafened.store(true, Ordering::Release);
         playback.render(&mut rendered, 1, &gate);
         assert_eq!(rendered, [0.0; 960]);
-        assert!(own.push([0.5; 960]).is_ok(), "deafening drains the listen queue");
+        assert!(
+            own.push([0.5; 960]).is_ok(),
+            "deafening drains the listen queue"
+        );
     }
 
     #[test]
@@ -1690,8 +1759,15 @@ mod tests {
         own.push([0.5; 960]).unwrap();
         let mut rendered = [0.0_f32; 1_000];
         playback.render(&mut rendered, 1, &gate);
-        assert_eq!(reference.pop().unwrap(), [0.75; 960], "the call and your own voice");
-        assert!(reference.pop().is_err(), "the second frame is not finished yet");
+        assert_eq!(
+            reference.pop().unwrap(),
+            [0.75; 960],
+            "the call and your own voice"
+        );
+        assert!(
+            reference.pop().is_err(),
+            "the second frame is not finished yet"
+        );
         // Deafening plays nothing, and the unfinished frame is forgotten.
         gate.deafened.store(true, Ordering::Release);
         playback.render(&mut rendered, 1, &gate);
@@ -1778,10 +1854,30 @@ mod tests {
         assert!(default_device_changed(Some("a"), || Some("b".into())));
         // A chosen device in use is never polled; a missing one is switched back to.
         let never = || -> Option<String> { panic!("A chosen device in use needs no polling") };
-        assert!(!chosen_device_changed(Some("mic"), Some("mic"), never, |_| panic!()));
-        assert!(chosen_device_changed(Some("default"), Some("mic"), || None, |id| id == "mic"));
-        assert!(!chosen_device_changed(Some("default"), Some("mic"), || Some("default".into()), |_| false));
-        assert!(chosen_device_changed(Some("a"), Some("mic"), || Some("b".into()), |_| false));
+        assert!(!chosen_device_changed(
+            Some("mic"),
+            Some("mic"),
+            never,
+            |_| panic!()
+        ));
+        assert!(chosen_device_changed(
+            Some("default"),
+            Some("mic"),
+            || None,
+            |id| id == "mic"
+        ));
+        assert!(!chosen_device_changed(
+            Some("default"),
+            Some("mic"),
+            || Some("default".into()),
+            |_| false
+        ));
+        assert!(chosen_device_changed(
+            Some("a"),
+            Some("mic"),
+            || Some("b".into()),
+            |_| false
+        ));
         assert!(!chosen_device_changed(None, Some("mic"), || None, |_| true));
     }
 
@@ -1881,9 +1977,14 @@ mod tests {
     #[test]
     fn a_microphone_has_room_for_bursts_on_windows() {
         use cpal::{BufferSize, SampleFormat, SupportedBufferSize, SupportedStreamConfig};
-        let config = SupportedStreamConfig::new(2, 44_100, SupportedBufferSize::Unknown, SampleFormat::F32);
+        let config =
+            SupportedStreamConfig::new(2, 44_100, SupportedBufferSize::Unknown, SampleFormat::F32);
         let size = input_stream_config(&config).buffer_size;
-        let expected = if cfg!(target_os = "windows") { BufferSize::Fixed(4_410) } else { BufferSize::Default };
+        let expected = if cfg!(target_os = "windows") {
+            BufferSize::Fixed(4_410)
+        } else {
+            BufferSize::Default
+        };
         assert_eq!(size, expected);
     }
     /// How much of 3 s of sound arrives when the reader is held up for 60 ms now and then, with
@@ -1894,9 +1995,13 @@ mod tests {
     fn a_held_up_microphone_loses_nothing() {
         use std::sync::atomic::AtomicUsize;
         use std::time::{Duration, Instant};
-        let device = cpal::default_host().default_input_device().expect("a microphone");
+        let device = cpal::default_host()
+            .default_input_device()
+            .expect("a microphone");
         let config = input_config(&device).unwrap();
-        let bytes_per_second = config.sample_rate() as usize * usize::from(config.channels()) * config.sample_format().sample_size();
+        let bytes_per_second = config.sample_rate() as usize
+            * usize::from(config.channels())
+            * config.sample_format().sample_size();
         let arrived = |stream_config: cpal::StreamConfig| {
             let (bytes, gaps) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
             let (heard, lost) = (bytes.clone(), gaps.clone());
@@ -1923,8 +2028,14 @@ mod tests {
             let before = bytes.load(Ordering::Relaxed);
             let start = Instant::now();
             std::thread::sleep(Duration::from_secs(3));
-            let part = (bytes.load(Ordering::Relaxed) - before) as f64 / (start.elapsed().as_secs_f64() * bytes_per_second as f64);
-            println!("{:?}: {:.1} % arrived, {} gaps", stream_config.buffer_size, part * 100.0, gaps.load(Ordering::Relaxed));
+            let part = (bytes.load(Ordering::Relaxed) - before) as f64
+                / (start.elapsed().as_secs_f64() * bytes_per_second as f64);
+            println!(
+                "{:?}: {:.1} % arrived, {} gaps",
+                stream_config.buffer_size,
+                part * 100.0,
+                gaps.load(Ordering::Relaxed)
+            );
             part
         };
         arrived(config.config());
@@ -1991,8 +2102,16 @@ mod tests {
             let mut data = vec![1.0f32; channels * 960];
             playback.render(&mut data, channels, &gate);
             playback.render(&mut data, channels, &gate);
-            assert_eq!(data[data.len() - channels..], expected, "{channels} channels");
-            assert_eq!(reference.pop().unwrap()[500], m, "the echo canceller hears the middle");
+            assert_eq!(
+                data[data.len() - channels..],
+                expected,
+                "{channels} channels"
+            );
+            assert_eq!(
+                reference.pop().unwrap()[500],
+                m,
+                "the echo canceller hears the middle"
+            );
         }
     }
 
@@ -2011,7 +2130,11 @@ mod tests {
             playback.render(&mut data, channels, &gate);
             playback.render(&mut data, channels, &gate);
             let last = data.chunks_exact(channels).next_back().unwrap();
-            assert_eq!(last.iter().filter(|&&sample| sample == 0.5).count(), speakers, "{channels} channels");
+            assert_eq!(
+                last.iter().filter(|&&sample| sample == 0.5).count(),
+                speakers,
+                "{channels} channels"
+            );
             assert!(last[speakers..].iter().all(|&sample| sample == 0.0));
         }
     }
@@ -2044,16 +2167,23 @@ mod tests {
         let stereo = default(2, 48_000, SampleFormat::F32);
         assert_eq!(native, [default(6, 44_100, SampleFormat::F32), stereo]);
         // Formats RustCord can't play, and no format at all: Windows converts plain stereo.
-        for unplayable in [Ok(default(2, 48_000, SampleFormat::I24)), Err("Default audio format is unavailable"),
+        for unplayable in [
+            Ok(default(2, 48_000, SampleFormat::I24)),
+            Err("Default audio format is unavailable"),
         ] {
-            let configs = select_output_configs(true, || unplayable, || Ok(std::iter::empty())).unwrap();
+            let configs =
+                select_output_configs(true, || unplayable, || Ok(std::iter::empty())).unwrap();
             assert_eq!(configs, [stereo]);
         }
         // A 16-channel mixer and a 384 kHz DAC, elsewhere than on Windows too.
-        for wide in [default(16, 48_000, SampleFormat::F32), default(2, 384_000, SampleFormat::F32),
+        for wide in [
+            default(16, 48_000, SampleFormat::F32),
+            default(2, 384_000, SampleFormat::F32),
         ] {
             for native_mix in [true, false] {
-                let configs = select_output_configs(native_mix, || Ok(wide), || Ok(std::iter::empty())).unwrap();
+                let configs =
+                    select_output_configs(native_mix, || Ok(wide), || Ok(std::iter::empty()))
+                        .unwrap();
                 assert_eq!(configs[0], wide);
             }
         }
@@ -2073,7 +2203,8 @@ mod tests {
         assert_eq!(voice, [default(1, 48_000, SampleFormat::F32)]);
         // Stereo wherever there is a choice: streams have two sides.
         let any = [1, 2, 6].map(|channels| range(channels, 44_100, 48_000, SampleFormat::F32));
-        let stereo_first = select_output_configs(false, || Err("not asked"), || Ok(any.into_iter())).unwrap();
+        let stereo_first =
+            select_output_configs(false, || Err("not asked"), || Ok(any.into_iter())).unwrap();
         assert_eq!(stereo_first, [stereo]);
         for kind in [
             cpal::ErrorKind::Xrun,
@@ -2113,7 +2244,10 @@ mod cushion_tests {
         }
         assert_eq!(failure.try_recv().ok(), None);
         assert!(audio.gate.is_ready());
-        assert_eq!(audio.gate.played_revision.load(Ordering::Acquire), audio.gate.revision.load(Ordering::Acquire));
+        assert_eq!(
+            audio.gate.played_revision.load(Ordering::Acquire),
+            audio.gate.revision.load(Ordering::Acquire)
+        );
     }
 
     #[test]
@@ -2174,7 +2308,9 @@ mod cushion_tests {
             room += block;
             while room >= request {
                 room -= request;
-                playback.asked(request, start + Duration::from_secs_f64(now as f64 / f64::from(rate)),
+                playback.asked(
+                    request,
+                    start + Duration::from_secs_f64(now as f64 / f64::from(rate)),
                 );
                 playback.render(&mut data, 1, &gate);
                 heard.extend(data.iter().map(|sample| *sample > 0.1));
@@ -2183,7 +2319,10 @@ mod cushion_tests {
         }
         let first = heard.iter().position(|heard| *heard).unwrap();
         let last = heard.iter().rposition(|heard| *heard).unwrap();
-        let gaps = heard[first..=last].windows(2).filter(|pair| pair[0] && !pair[1]).count();
+        let gaps = heard[first..=last]
+            .windows(2)
+            .filter(|pair| pair[0] && !pair[1])
+            .count();
         (gaps, (first + offset).saturating_sub(warm_up))
     }
 
@@ -2192,21 +2331,41 @@ mod cushion_tests {
         // 1365 and 2048 are what PipeWire's ALSA plug-in asked for in #569.
         let mut failed = Vec::new();
         for (rate, request, block) in [
-            (48_000, 480, 480), (48_000, 960, 960), (48_000, 1024, 1024), (48_000, 1365, 1365),
-            (48_000, 2048, 2048), (48_000, 4800, 4800), (48_000, 128, 128), (44_100, 441, 441),
-            (44_100, 1024, 1024), (44_100, 2048, 2048), (48_000, 512, 1024), (48_000, 512, 2048),
-            (48_000, 1024, 2048), (48_000, 1365, 1024), (48_000, 1365, 2048),
+            (48_000, 480, 480),
+            (48_000, 960, 960),
+            (48_000, 1024, 1024),
+            (48_000, 1365, 1365),
+            (48_000, 2048, 2048),
+            (48_000, 4800, 4800),
+            (48_000, 128, 128),
+            (44_100, 441, 441),
+            (44_100, 1024, 1024),
+            (44_100, 2048, 2048),
+            (48_000, 512, 1024),
+            (48_000, 512, 2048),
+            (48_000, 1024, 2048),
+            (48_000, 1365, 1024),
+            (48_000, 1365, 2048),
         ] {
             let frame = rate as usize / 50;
-            let runs: Vec<_> = (0..frame).step_by(35).map(|offset| play_speech(rate, request, block, offset)).collect();
+            let runs: Vec<_> = (0..frame)
+                .step_by(35)
+                .map(|offset| play_speech(rate, request, block, offset))
+                .collect();
             let gaps: usize = runs.iter().map(|run| run.0).sum();
             let delay = runs.iter().map(|run| run.1).max().unwrap() * 1000 / rate as usize;
-            println!("{rate} Hz, {request} at a time every {block}: {gaps} gaps in {} runs, starts within {delay} ms", runs.len());
+            println!(
+                "{rate} Hz, {request} at a time every {block}: {gaps} gaps in {} runs, starts within {delay} ms",
+                runs.len()
+            );
             if gaps > 0 {
                 failed.push((rate, request, block, gaps));
             }
         }
-        assert!(failed.is_empty(), "speech was interrupted (rate, request, block, gaps): {failed:?}");
+        assert!(
+            failed.is_empty(),
+            "speech was interrupted (rate, request, block, gaps): {failed:?}"
+        );
     }
 
     /// Plays 30 bursts of a quiet tone on the default speaker and counts the interruptions:
@@ -2218,11 +2377,14 @@ mod cushion_tests {
         gate.ready.store(true, Ordering::Release);
         let revision = gate.revision.load(Ordering::Acquire);
         assert!(gate.acknowledge(revision));
-        let device = cpal::default_host().default_output_device().expect("a speaker");
+        let device = cpal::default_host()
+            .default_output_device()
+            .expect("a speaker");
         let mut speakers = build_output(&device, &gate, revision, 0).unwrap();
         speakers.stream.play().unwrap();
         std::thread::sleep(Duration::from_millis(500));
-        let tone: Frame = std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 96.0).sin() * 0.05);
+        let tone: Frame =
+            std::array::from_fn(|i| (i as f32 * std::f32::consts::TAU / 96.0).sin() * 0.05);
         crate::health::PLAYBACK_GAPS.store(0, Ordering::Relaxed);
         let mut due = Instant::now();
         for burst in 0..30 {
@@ -2235,6 +2397,10 @@ mod cushion_tests {
             due += Duration::from_millis(300 + burst * 7);
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
-        assert_eq!(crate::health::PLAYBACK_GAPS.load(Ordering::Relaxed), 0, "interruptions in 30 bursts");
+        assert_eq!(
+            crate::health::PLAYBACK_GAPS.load(Ordering::Relaxed),
+            0,
+            "interruptions in 30 bursts"
+        );
     }
 }

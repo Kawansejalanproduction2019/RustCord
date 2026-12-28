@@ -208,6 +208,10 @@ pub enum Command {
     /// Live application audio for your outgoing voice (the MicSoundboard plugin):
     /// capture `app` at `volume`, or stop with `None`, for the call `gen` in `channel`.
     VoiceMicApp { gen: u64, channel: Id, app: Option<String>, volume: f32 },
+    /// Scene ambience under your voice (the MicSoundboard plugin): scene id
+    /// (0 = off, plugin off included), volume percent, duck while speaking.
+    /// Kept and applied to every call, like the bitrate.
+    VoiceScene { scene: u8, volume_percent: u8, duck: bool },
     /// Look at what your Spotify is playing and put it in (or take it out of) your
     /// presence (when the Spotify connection's "Display Spotify as your status" is on).
     SpotifyPoll { user: Id, fresh: bool },
@@ -1103,6 +1107,8 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
     // MicSoundboard's live application audio: the running capture and what was last asked for.
     let mut mic_app: Option<MicAppAudio> = None;
     let mut mic_app_wanted: Option<(u64, Id, String, f32)> = None;
+    // MicSoundboard's scene ambience, applied to every call (0 = off).
+    let mut voice_scene: (u8, u8, bool) = (0, 0, true);
     let mut suppressed = false;
     // Your camera is on in the call (voice states say so: `self_video`).
     let mut video_on = false;
@@ -1642,6 +1648,7 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 if let Some(bitrate) = voice_bitrate {
                     handle.set_bitrate(bitrate);
                 }
+                handle.set_scene_ambience(voice_scene.0, voice_scene.1, voice_scene.2);
                 // Other people's cameras: the app reads their pictures from here.
                 let feeds = handle.camera_feeds();
                 feeds.set_wake(eframe::new_picture);
@@ -1945,6 +1952,12 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                 suppressed = on;
                 if let Some(c) = &call {
                     c.set_self_mute(voice_where.is_some_and(|w| w.2) || on);
+                }
+            }
+            Command::VoiceScene { scene, volume_percent, duck } => {
+                voice_scene = (scene, volume_percent, duck);
+                if let Some(c) = &call {
+                    c.set_scene_ambience(scene, volume_percent, duck);
                 }
             }
             Command::VoiceMicSound { gen, channel, sound } => {

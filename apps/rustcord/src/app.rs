@@ -720,6 +720,8 @@ pub struct RustCord {
     pub call_popout: Option<Box<crate::ui::call_popout::CallPopout>>,
     /// Voice & Video preferences, device list, mic test and call view menus.
     pub voice_ui: crate::voice_call::VoiceUi,
+    /// MeetingTranscript: record panel, transcript session, finished files.
+    pub record: crate::voice_call::RecordState,
     /// The soundboard picker, the servers' sounds and sounds waiting to play.
     pub soundboard: crate::ui::soundboard::Soundboard,
     /// Whether Rencord's DoNotTrack was on when last looked at (see `do_not_track_tick`).
@@ -1297,6 +1299,7 @@ impl RustCord {
             dismissed_calls: Default::default(),
             call_popout: None,
             voice_ui: crate::voice_call::VoiceUi::load(),
+            record: Default::default(),
             soundboard: Default::default(),
             rpc_activities: Default::default(),
             rpc_sent: None,

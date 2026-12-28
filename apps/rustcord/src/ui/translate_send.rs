@@ -274,6 +274,7 @@ impl RustCord {
             }
             Settle::Put(translation) => put_in_box(ui.ctx(), &mut self.drafts, ch, translation),
         }
+        let settings = self.translate_plugin().map(|(_, s)| s.clone());
         let Some(o) = self.translator.outgoing(ch) else {
             return;
         };
@@ -303,10 +304,20 @@ impl RustCord {
                 );
                 (text, t.text_normal, Some(BarAction::Close))
             }
-            State::Done { from, .. } => {
-                let text = trf(
-                    "Translated from {from} into {to}. Press Enter to send it.",
-                    &[("from", &language(from)), ("to", &language(o.to))],
+            State::Done { from, text: translated } => {
+                // The bar shows the actual outgoing preview: what Enter
+                // will send, with what you typed kept visible under it
+                // while that setting is on.
+                let preview = settings
+                    .as_ref()
+                    .map(|s| plugin::outgoing_preview(s, &o.original, translated))
+                    .unwrap_or_else(|| translated.clone());
+                let text = format!(
+                    "{}\n{preview}",
+                    trf(
+                        "Translated from {from} into {to}. Press Enter to send it.",
+                        &[("from", &language(from)), ("to", &language(o.to))],
+                    )
                 );
                 (text, t.text_normal, Some(BarAction::Undo))
             }
@@ -326,7 +337,12 @@ impl RustCord {
         };
         let working = matches!(o.state, State::Working | State::Downloading { .. });
 
-        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+        // The Done preview wraps; the bar grows with it (capped, the box
+        // itself holds the full translation).
+        let wrap_w = (ui.available_width() - 16.0 - 24.0 - 96.0).max(80.0);
+        let galley = ui.painter().layout(text.clone(), FontId::proportional(14.0), color, wrap_w);
+        let bar_h = (galley.size().y + 16.0).clamp(32.0, 160.0);
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), bar_h), Sense::hover());
         let p = ui.painter().clone();
         p.rect_filled(
             bar,
@@ -338,7 +354,7 @@ impl RustCord {
             },
             t.bg_secondary,
         );
-        let mid = bar.center().y;
+        let mid = bar.top() + 16.0;
         // On the left: a spinner while it works, else the translate icon.
         let mark = Rect::from_center_size(pos2(bar.left() + 16.0 + 8.0, mid), vec2(16.0, 16.0));
         if working {
@@ -366,7 +382,7 @@ impl RustCord {
             Some(BarAction::Undo) => {
                 let galley = p.layout_no_wrap(tr("Undo").to_string(), bold_font(14.0), t.text_link);
                 let w = galley.size().x + 32.0;
-                let r = Rect::from_min_size(pos2(bar.right() - w, bar.top()), vec2(w, 32.0));
+                let r = Rect::from_min_size(pos2(bar.right() - w, bar.top()), vec2(w, bar_h));
                 let resp = ui
                     .interact(r, egui::Id::new(("translate_undo", ch.0)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -389,7 +405,7 @@ impl RustCord {
             }
             Some(BarAction::Close) => {
                 let close =
-                    Rect::from_min_size(pos2(bar.right() - 44.0, bar.top()), vec2(40.0, 32.0));
+                    Rect::from_min_size(pos2(bar.right() - 44.0, bar.top()), vec2(40.0, bar_h));
                 let resp = ui
                     .interact(
                         close,
@@ -433,13 +449,8 @@ impl RustCord {
         }
         let clip = Rect::from_min_max(bar.min, pos2(text_right - 8.0, bar.bottom()))
             .intersect(p.clip_rect());
-        p.with_clip_rect(clip).text(
-            pos2(mark.right() + 8.0, mid),
-            Align2::LEFT_CENTER,
-            text,
-            FontId::proportional(14.0),
-            color,
-        );
+        let text_y = bar.top() + ((bar_h - galley.size().y) / 2.0).max(8.0);
+        p.with_clip_rect(clip).galley(pos2(mark.right() + 8.0, text_y), galley, color);
 
         match clicked {
             Some(BarAction::Undo) => {
@@ -565,7 +576,7 @@ mod tests {
             "+:joy:",
             "s/teh/the/",
             "https://x.com/a",
-            "😀 <@123>",
+            "\u{1f600} <@123>",
             "`ok`",
             ":joy:",
             "```\nfn main() {}\n```",

@@ -613,13 +613,30 @@ impl Capture {
                 return Err("That source can't be shared on Windows");
             }
         };
-        // System audio is best effort: without it (older Windows, no output device) the
-        // video share continues and the transport sends no soundshare packets.
-        let audio = audio.and_then(|send| {
-            audio::Audio::start(send, ready, audio_epoch, app)
-                .inspect_err(|error| log::warn!("Go Live: sharing without system audio ({error})"))
-                .ok()
-        });
+        // System audio is best effort for the picture: without it (older Windows, no
+        // output device) the video share continues and the transport sends no
+        // soundshare packets. It is not silent any more, though: the failure is
+        // published for the UI to warn about, with continue-without-audio and retry
+        // as the user's choices (#665). No device-loopback fallback is offered: it
+        // would capture RustCord's own call playback and echo the other
+        // participants into the stream.
+        let audio = match audio {
+            Some(send) => {
+                let generation = crate::audio_status::begin();
+                match audio::Audio::start(send, ready, audio_epoch, app, generation) {
+                    Ok(audio) => Some(audio),
+                    Err(error) => {
+                        log::warn!("Go Live: sharing without system audio ({error})");
+                        crate::audio_status::failed(generation, error);
+                        None
+                    }
+                }
+            }
+            None => {
+                crate::audio_status::not_requested();
+                None
+            }
+        };
         Ok(Capture {
             started: Some(started),
             audio,

@@ -2703,7 +2703,7 @@ impl Store {
             if !self.presence_ts.contains_key(&u.id) && (p.status != "offline" || self.presences.contains_key(&u.id)) {
                 self.presences.insert(u.id, p);
             }
-            self.users.entry(u.id).or_insert(u);
+            self.remember_user(u);
         }
         for (uid, info) in fresh_members {
             self.members.insert((gid, uid), info);
@@ -2813,7 +2813,7 @@ impl Store {
                     let info = MemberInfo { nick: member["nick"].as_str().map(str::to_string), roles: ids(&member["roles"]), styles: member_styles(member) };
                     self.members.insert((g, m.id), info);
                 }
-                self.users.insert(m.id, m);
+                self.remember_user(m);
             }
         }
     }
@@ -2996,11 +2996,30 @@ impl Store {
 
     // ---- presence & friends -----------------------------------------------
 
+    /// Remember a user from any payload, keeping the server tag RustCord
+    /// already knows when this payload carries none: partial user objects
+    /// (a PRESENCE_UPDATE's, a voice state's member) leave `primary_guild`
+    /// out, and replacing the whole user with one wiped the tag chip from
+    /// every surface until a fuller payload happened by. A payload that
+    /// does carry a tag replaces it, `identity_enabled: false` included.
+    /// Returns the user as remembered, for callers holding their own copy
+    /// (a message's author).
+    fn remember_user(&mut self, mut u: User) -> User {
+        if u.primary_guild.is_none() && u.clan.is_none() {
+            if let Some(old) = self.users.get(&u.id) {
+                u.primary_guild = old.primary_guild.clone();
+                u.clan = old.clan.clone();
+            }
+        }
+        self.users.insert(u.id, u.clone());
+        u
+    }
+
     /// A PRESENCE_UPDATE, or one entry of READY_SUPPLEMENTAL's presences.
     pub fn presence_update(&mut self, v: &Value) {
         if let Ok(u) = User::deserialize(&v["user"]) {
             if !u.username.is_empty() && Some(u.id) != self.me_id() {
-                self.users.insert(u.id, u);
+                self.remember_user(u);
             }
         }
         self.put_presence(v);
@@ -3236,6 +3255,7 @@ impl Store {
             return false;
         }
         self.keep_thread(&mut m);
+        m.author = self.remember_user(m.author.clone());
         let Some(cm) = self.messages.get_mut(&m.channel_id) else { return false };
         // Reading history a jump left short of the present: a new message
         // isn't put after it (it would look like the next one), and the
@@ -3244,7 +3264,6 @@ impl Store {
             cm.present.clear();
             return false;
         }
-        self.users.insert(m.author.id, m.author.clone());
         // Replace RustCord's optimistic copy when the gateway echoes it back.
         if let Some(nonce) = m.nonce_string() {
             cm.list.retain(|x| !((x.meta.pending || x.meta.failed) && x.author.id == m.author.id && x.nonce_string().as_deref() == Some(nonce.as_str())));
@@ -3297,7 +3316,7 @@ impl Store {
     /// The authors, threads and games a REST page brings.
     fn learn_page(&mut self, msgs: &mut [Message]) {
         for m in msgs.iter_mut() {
-            self.users.insert(m.author.id, m.author.clone());
+            m.author = self.remember_user(m.author.clone());
             self.keep_thread(m);
         }
         for m in msgs.iter() {
@@ -3943,6 +3962,28 @@ mod tests {
         assert!(store.guilds[&gid].guild.tag().is_none());
         store.guild_update(&json!({ "id": "500", "features": ["GUILD_TAGS"], "profile": null }));
         assert!(store.guilds[&gid].guild.tag().is_none());
+    }
+
+    /// A partial user object (a PRESENCE_UPDATE's carries no
+    /// `primary_guild`) must not wipe the server tag a fuller payload
+    /// brought; a payload that does carry one replaces it.
+    #[test]
+    fn partial_users_keep_their_server_tag() {
+        let mut store = Store::default();
+        store.presence_update(&json!({
+            "user": { "id": "2", "username": "pat",
+                      "primary_guild": { "identity_guild_id": "500", "identity_enabled": true, "tag": "SOL", "badge": "abc" } },
+            "status": "online",
+        }));
+        assert_eq!(store.users[&Id(2)].server_tag().map(|(t, _)| t), Some("SOL".into()));
+        store.presence_update(&json!({ "user": { "id": "2", "username": "pat" }, "status": "idle" }));
+        assert_eq!(store.users[&Id(2)].server_tag().map(|(t, _)| t), Some("SOL".into()));
+        store.presence_update(&json!({
+            "user": { "id": "2", "username": "pat",
+                      "primary_guild": { "identity_guild_id": "500", "identity_enabled": false, "tag": "SOL", "badge": "abc" } },
+            "status": "online",
+        }));
+        assert_eq!(store.users[&Id(2)].server_tag(), None);
     }
 
     /// Discord's channel list leaves out the server hub (type 20), channels

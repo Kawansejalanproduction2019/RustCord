@@ -32,8 +32,8 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.1",
-    date: (2026, 12, 27),
+    version: "0.4.62-fork.2",
+    date: (2026, 12, 28),
     sections: &[
         Section {
             kind: Kind::New,
@@ -45,7 +45,10 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
         },
         Section {
             kind: Kind::Fixed,
-            changes: &[("Deleted messages stay in the log.", "MessageLogger keeps deleted messages when you switch channels or restart, as your retention setting says.")],
+            changes: &[
+                ("Deleted messages stay in the log.", "MessageLogger keeps deleted messages when you switch channels or restart, as your retention setting says."),
+                ("Server tags stay on users.", "A partial user update no longer erases a known server tag, so the chip stays beside names."),
+            ],
         },
     ],
 };

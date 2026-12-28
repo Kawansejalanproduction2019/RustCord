@@ -2467,4 +2467,31 @@ mod guild_image_tests {
         assert_eq!(image_extension("a_123"), "gif");
         assert_eq!(image_extension("123"), "png");
     }
+    #[test]
+    fn server_tag_shows_only_when_worn() {
+        let wearing = |enabled: Option<bool>, tag: Option<&str>| User {
+            primary_guild: Some(Box::new(PrimaryGuild {
+                identity_guild_id: Some(Id(500)),
+                identity_enabled: enabled,
+                tag: tag.map(String::from),
+                badge: Some("abc".into()),
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            wearing(Some(true), Some("SOL")).server_tag(),
+            Some(("SOL".into(), Some("https://cdn.discordapp.com/guild-tag-badges/500/abc.png?size=32".into())))
+        );
+        assert_eq!(wearing(Some(true), Some("SOL")).server_tag_guild(), Some(Id(500)));
+        // Hidden by its owner, empty, or absent: no chip anywhere.
+        assert_eq!(wearing(Some(false), Some("SOL")).server_tag(), None);
+        assert_eq!(wearing(Some(false), Some("SOL")).server_tag_guild(), None);
+        assert_eq!(wearing(Some(true), Some("")).server_tag(), None);
+        assert_eq!(wearing(Some(true), None).server_tag(), None);
+        assert_eq!(User::default().server_tag(), None);
+        // The older `clan` name still counts.
+        let mut old = wearing(Some(true), Some("SOL"));
+        old.clan = old.primary_guild.take();
+        assert_eq!(old.server_tag().map(|(t, _)| t), Some("SOL".into()));
+    }
 }

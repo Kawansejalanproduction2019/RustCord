@@ -32,23 +32,22 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.3",
+    version: "0.4.62-fork.4",
     date: (2026, 12, 28),
     sections: &[
         Section {
             kind: Kind::New,
-            changes: &[("Windows x64 builds from the fork.", "This fork's CI now builds and uploads the Windows x64 installer alongside the ARM64 one.")],
-        },
-        Section {
-            kind: Kind::Improved,
-            changes: &[("Updates come from the fork.", "The updater now checks this fork's releases instead of upstream, so fork fixes are not overwritten.")],
+            changes: &[
+                ("Plugins can decorate voice rows.", "Plugin API v2 adds voice decoration with settings; the voice-tags example shows server tags and elapsed time."),
+                ("Eight new voice effect presets.", "More built-in voice styles to pick from, alongside the existing effects."),
+                ("Claim quest rewards in the app.", "Finished quests can be claimed from the Quests page, and QuestHelper reminds you about unclaimed rewards."),
+                ("Push-to-talk, properly set up.", "A settings panel for push-to-talk, with a release delay and a separate push-to-mute key."),
+            ],
         },
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Deleted messages stay in the log.", "MessageLogger keeps deleted messages when you switch channels or restart, as your retention setting says."),
-                ("Server tags stay on users.", "A partial user update no longer erases a known server tag, so the chip stays beside names."),
-                ("Server tags in voice channels.", "Voice channel lists now show worn server tags and how long each person has been there."),
+                ("Voice timers tell the truth.", "Elapsed time only shows where the join is known, and a known join survives a restart once confirmed."),
             ],
         },
     ],

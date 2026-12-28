@@ -26,6 +26,10 @@ const MAX_PER_CHANNEL: usize = 1000;
 /// The READY snapshot (zlib-compressed JSON, sealed). Bump when its shape changes.
 const READY_FILE: &str = "ready-v2.bin";
 const SOCIAL_FILE: &str = "social-v1.bin";
+/// Observed voice join times (sealed JSON, see `store::Store::voice_since_bytes`):
+/// who was seen joining which voice channel when, so their timer can
+/// resume after a restart if a snapshot still lists them there.
+const VOICE_SINCE_FILE: &str = "voice-since-v1.bin";
 /// What the RustCord registry said about the profiles opened (sealed JSON).
 const REGISTRY_FILE: &str = "registry-v1.bin";
 /// Where channels' pages go (sealed JSON).
@@ -393,6 +397,18 @@ pub fn save_social(account: Id, json: &[u8]) {
 
 pub fn forget_social(account: Id) {
     forget_file(account, SOCIAL_FILE);
+}
+
+/// The account's observed voice join times, as they were saved.
+pub fn load_voice_since(account: Id) -> Option<Vec<u8>> {
+    load_sealed(account, VOICE_SINCE_FILE)
+}
+
+/// Keep those join times (a few KB at most, changed only on a voice join
+/// or leave: written right away, so two quick changes can't overtake
+/// each other and a restart right after a join still resumes it).
+pub fn save_voice_since(account: Id, json: &[u8]) {
+    save_sealed(account, VOICE_SINCE_FILE, json);
 }
 
 /// The RustCord registry's answers about the profiles this account opened

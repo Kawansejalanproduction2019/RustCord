@@ -685,6 +685,8 @@ pub struct RustCord {
     pub orbs: Option<u64>,
     /// Quests page: "Claimed Quests" tab instead of "All Quests".
     pub quests_claimed_tab: bool,
+    /// Quests QuestHelper has already reminded about this run.
+    pub quest_reminded: HashSet<Id>,
     pub shop: Option<Result<discord::commerce::Shop, String>>,
     /// Your subscriptions, as `ui::nitro` last loaded them (Nitro Home,
     /// and whether custom emoji are yours to use).
@@ -1275,6 +1277,7 @@ impl RustCord {
             quests: None,
             orbs: None,
             quests_claimed_tab: false,
+            quest_reminded: HashSet::new(),
             shop: None,
             nitro: None,
             nitro_perk_sync: None,
@@ -2430,6 +2433,7 @@ impl RustCord {
                 self.toast(crate::i18n::trf("Message failed to send: {error}", &[("error", &error)]), true);
             }
             Event::Error(e) => self.toast(e, true),
+            Event::Notice(e) => self.toast(e, false),
             Event::Bytes { url, result } if self.soundboard.waiting(&url) => {
                 self.soundboard_bytes(&url, result.as_ref().ok().cloned());
                 if let Ok(bytes) = result {
@@ -2591,6 +2595,21 @@ impl RustCord {
             }
             Event::Quests(result) => match result {
                 Ok((list, orbs)) => {
+                    // QuestHelper: one reminder per finished quest whose
+                    // reward is still unclaimed, inside its filters. It
+                    // only reminds; claiming stays a click on the tile.
+                    if let Some(plugin) = self.rencord.enabled(rencord::plugins::quest_helper::ID) {
+                        let filters = rencord::plugins::quest_helper::Filters::from_settings(&plugin.settings);
+                        let waiting: Vec<(Id, String)> = rencord::plugins::quest_helper::reminders(&list, &filters)
+                            .into_iter()
+                            .filter(|q| !self.quest_reminded.contains(&q.id))
+                            .map(|q| (q.id, q.config.messages.quest_name.clone()))
+                            .collect();
+                        for (id, name) in waiting {
+                            self.quest_reminded.insert(id);
+                            self.toast(crate::i18n::trf("Quest finished: {name}. Its reward is waiting to be claimed on the Quests page.", &[("name", &name)]), false);
+                        }
+                    }
                     self.quests = Some(Ok(list));
                     if orbs.is_some() {
                         self.orbs = orbs;
@@ -2826,7 +2845,9 @@ impl RustCord {
                 if let Some(s) = v["user_settings_proto"].as_str().and_then(|b| discord::settings_proto::decode(b).ok()) {
                     self.apply_account_settings(s, false);
                 }
+                self.restore_voice_since(&v);
                 self.store.load_ready(&v);
+                self.save_voice_since();
                 // (Back to the thread that read it, to be freed there.)
                 drop(v);
                 self.trim_once_settled(500);
@@ -2841,6 +2862,34 @@ impl RustCord {
                 );
                 self.restore_ready_nav(true);
             }
+        }
+    }
+
+    /// Before a READY (live or the cached snapshot) replaces the store:
+    /// take in this account's observed voice join times from disk, once
+    /// per account. They stay pending until the snapshot lists each
+    /// person in that channel again; whoever it lists without one was
+    /// already there and shows no timer.
+    fn restore_voice_since(&mut self, ready: &Value) {
+        if self.demo {
+            return;
+        }
+        let Some(account) = Id::from_value(&ready["user"]["id"]) else { return };
+        if self.store.voice_since_account() == Some(account) {
+            return;
+        }
+        let bytes = crate::cache::load_voice_since(account).unwrap_or_default();
+        self.store.restore_voice_since(account, &bytes, (now_ms() / 1000) as i64);
+    }
+
+    /// Write the voice join times back when they changed (a join observed,
+    /// a leave, an unconfirmed restore dropped), under their own account.
+    fn save_voice_since(&mut self) {
+        if !self.store.take_voice_since_dirty() || self.demo {
+            return;
+        }
+        if let Some(account) = self.store.voice_since_account() {
+            crate::cache::save_voice_since(account, &self.store.voice_since_bytes());
         }
     }
 
@@ -2873,6 +2922,7 @@ impl RustCord {
                 self.saved.clear();
                 self.api(crate::saved::ALL_TAG, reqwest::Method::GET, "/users/@me/saved-messages?bookmark_ids=true", None);
                 log::info!("gateway: READY received ({} ms after start), loading account data", crate::diagnostics::ms_since_start());
+                self.restore_voice_since(&d);
                 self.store.load_ready(&d);
                 // (Your age decides the content filters' defaults.)
                 self.sensitive_masks.set(None);
@@ -2960,7 +3010,12 @@ impl RustCord {
             "VOICE_CHANNEL_STATUS_UPDATE" => self.store.voice_status_update(&d),
             "VOICE_CHANNEL_START_TIME_UPDATE" => self.store.voice_start_time_update(&d),
             // (Discord asks again after a resume.)
-            "RESUMED" => self.store.channel_info_asked.clear(),
+            "RESUMED" => {
+                self.store.channel_info_asked.clear();
+                // A resume replays what was missed; no snapshot follows, so
+                // live voice states are joins again from here.
+                self.store.voice_snapshot_done();
+            }
             // Scheduled events, kept up to date from the gateway as in Discord web.
             "GUILD_SCHEDULED_EVENT_CREATE" | "GUILD_SCHEDULED_EVENT_UPDATE" => self.store.scheduled_event_upsert(&d),
             "GUILD_SCHEDULED_EVENT_DELETE" => self.store.scheduled_event_delete(&d),
@@ -3305,6 +3360,9 @@ impl RustCord {
                 for c in d["lazy_private_channels"].as_array().into_iter().flatten() {
                     self.store.add_private_channel(c);
                 }
+                // The initial voice snapshot is complete: live voice states
+                // for people not in it are joins from here on.
+                self.store.voice_snapshot_done();
                 self.social_ready();
             }
             "RELATIONSHIP_ADD" | "RELATIONSHIP_UPDATE" => {
@@ -3393,6 +3451,7 @@ impl RustCord {
             }
             _ => {}
         }
+        self.save_voice_since();
     }
 
     fn delete_message_locally(&mut self, channel: Id, id: Id) {
@@ -6713,7 +6772,7 @@ impl eframe::App for RustCord {
         }
         dev_input(ctx, raw);
         crate::ui::scroll::note_input(ctx, raw);
-        self.autoscroll.filter(ctx, raw, !crate::hotkey::is_push_to_talk(crate::hotkey::MIDDLE_BUTTON));
+        self.autoscroll.filter(ctx, raw, !crate::hotkey::is_push_to_talk(crate::hotkey::MIDDLE_BUTTON) && !crate::hotkey::is_push_to_mute(crate::hotkey::MIDDLE_BUTTON));
     }
 
     /// What shows where nothing is drawn: the system's backdrop when the

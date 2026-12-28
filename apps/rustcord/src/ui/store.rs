@@ -104,7 +104,7 @@ impl RustCord {
         match action {
             Some(StoreAction::Open(url)) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
             Some(StoreAction::Enroll(quest, sealed)) => self.backend.send(Command::EnrollQuest { quest, sealed }),
-            Some(StoreAction::Claim(quest, sealed)) => self.backend.send(Command::ClaimQuest { quest, sealed }),
+            Some(StoreAction::Claim(quest, sealed)) => self.backend.send(Command::ClaimQuest { quest, sealed, captcha: None, captcha_solved: false }),
             Some(StoreAction::Watch(id)) => self.watch_quest(id),
             Some(StoreAction::Page(p)) => self.open_store_page(p),
             Some(StoreAction::ClaimedTab(on)) => self.quests_claimed_tab = on,

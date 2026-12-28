@@ -152,9 +152,11 @@ pub fn reward_label(quest: &Quest) -> String {
     }
 }
 
-/// Whether a claim failure is Discord demanding a captcha, which RustCord
-/// cannot answer on this path: the honest message names it and points at
-/// claiming in Discord itself instead of showing the raw error.
+/// Whether a claim failure is Discord demanding a captcha. The first
+/// showable challenge opens the captcha dialog for the person to solve;
+/// this names the demands that fall back to claiming in Discord itself
+/// (already solved once, or a kind the dialog cannot show) instead of
+/// showing the raw error.
 pub fn claim_error_is_captcha(error: &str) -> bool {
     error.to_ascii_lowercase().contains("captcha")
 }

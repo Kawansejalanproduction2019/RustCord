@@ -32,8 +32,8 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.8",
-    date: (2026, 12, 28),
+    version: "0.4.62-fork.9",
+    date: (2026, 12, 29),
     sections: &[
         Section {
             kind: Kind::New,
@@ -48,7 +48,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
             kind: Kind::Fixed,
             changes: &[
                 ("Voice channel timer matches Discord.", "The header timer reads Discord's session start time, and per-person timers are gone."),
-                ("Updates arrive on their own.", "The fork checks for a new release every fifteen minutes, not every six hours."),
+                ("Quest claim captcha stays in the app.", "When Discord asks for a captcha to claim a reward, solve it in RustCord and the claim is sent again."),
                 ("Voice Tags stays on.", "The bundled plugin no longer disables itself in a real voice list, and plugin errors say why."),
             ],
         },

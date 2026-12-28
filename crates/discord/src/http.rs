@@ -1654,8 +1654,8 @@ impl Http {
     /// page: `POST /quests/{id}/claim-reward` with the quest's sealed
     /// traffic metadata echoed back. Only ever sent on the person's own
     /// click; nothing claims on its own.
-    pub async fn claim_quest_reward(&self, quest: Id, traffic_sealed: Option<&str>) -> Result<()> {
-        self.request(Method::POST, &format!("/quests/{quest}/claim-reward"), Some(claim_reward_body(traffic_sealed))).await?;
+    pub async fn claim_quest_reward(&self, quest: Id, traffic_sealed: Option<&str>, captcha: Option<&crate::model::CaptchaAnswer>) -> Result<()> {
+        self.request_with(Method::POST, &format!("/quests/{quest}/claim-reward"), Some(claim_reward_body(traffic_sealed)), &captcha_headers(captcha)).await?;
         Ok(())
     }
 
@@ -1976,6 +1976,14 @@ mod tests {
             })
         );
         assert_eq!(claim_reward_body(None)["traffic_metadata_sealed"], Value::Null);
+        // A solved captcha rides as headers; the body above does not change.
+        let answer = crate::model::CaptchaAnswer { key: "solved".into(), rqtoken: Some("rq".into()), session_id: Some("sess".into()) };
+        assert_eq!(captcha_headers(Some(&answer)), vec![
+            ("X-Captcha-Key", "solved".to_string()),
+            ("X-Captcha-Rqtoken", "rq".to_string()),
+            ("X-Captcha-Session-Id", "sess".to_string()),
+        ]);
+        assert!(captcha_headers(None).is_empty());
     }
 
     #[test]

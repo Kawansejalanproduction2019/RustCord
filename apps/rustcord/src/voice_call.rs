@@ -407,6 +407,9 @@ pub struct VoicePrefs {
     pub sounds: bool,
     /// "User Volume" per person (0–500 %), like Discord's right-click slider.
     pub user_volumes: std::collections::HashMap<u64, f32>,
+    /// Default User Volume and ringtone/call-cue volumes (None: as before).
+    #[serde(default)]
+    pub call_sound_mixer: crate::ui::call_sound_mixer::CallSoundMixer,
     /// "Stream Volume" per streamer (0–500 %), kept for their next stream like Discord's.
     pub stream_volumes: std::collections::HashMap<u64, f32>,
     /// Streamers whose stream plays silent for you (a stream's "Mute"), kept like the volume.
@@ -415,6 +418,13 @@ pub struct VoicePrefs {
     /// someone else in the call talks, by `stream_attenuation_strength` percent (50 by default).
     pub stream_attenuation: bool,
     pub stream_attenuation_strength: f32,
+    /// Discord Attenuation for other applications (Windows), off until chosen.
+    #[serde(default)]
+    pub app_attenuation: bool,
+    #[serde(default = "default_attenuation_strength")]
+    pub app_attenuation_strength: f32,
+    #[serde(default)]
+    pub app_attenuation_when_self: bool,
     /// People muted for you only (Discord's local "Mute").
     pub local_mutes: HashSet<u64>,
     /// People whose soundboard sounds don't play for you ("Mute Soundboard").
@@ -515,6 +525,8 @@ pub struct VoicePrefs {
     pub overlay_off_games: Vec<OverlayGame>,
 }
 
+fn default_attenuation_strength() -> f32 { 50.0 }
+
 impl Default for VoicePrefs {
     fn default() -> Self {
         // Voice Isolation is Discord's default input profile too.
@@ -537,10 +549,14 @@ impl Default for VoicePrefs {
             automatic_sensitivity: None,
             sounds: true,
             user_volumes: Default::default(),
+            call_sound_mixer: Default::default(),
             stream_volumes: Default::default(),
             stream_mutes: Default::default(),
             stream_attenuation: true,
             stream_attenuation_strength: 50.0,
+            app_attenuation: false,
+            app_attenuation_strength: 50.0,
+            app_attenuation_when_self: false,
             local_mutes: Default::default(),
             local_soundboard_mutes: Default::default(),
             disabled_videos: Default::default(),
@@ -614,6 +630,7 @@ impl VoicePrefs {
     pub fn reset(&mut self) {
         let old = std::mem::take(self);
         self.user_volumes = old.user_volumes;
+        self.call_sound_mixer = old.call_sound_mixer;
         self.stream_volumes = old.stream_volumes;
         self.stream_mutes = old.stream_mutes;
         self.local_mutes = old.local_mutes;
@@ -734,6 +751,9 @@ impl VoicePrefs {
             input_sensitivity_db: self.input_sensitivity,
             automatic_sensitivity: self.auto_sensitivity(),
             stream_attenuation: if self.stream_attenuation { self.stream_attenuation_strength.clamp(0.0, 100.0) / 100.0 } else { 0.0 },
+            app_attenuation: self.app_attenuation,
+            app_attenuation_strength: self.app_attenuation_strength.clamp(0.0, 100.0) / 100.0,
+            app_attenuation_when_self: self.app_attenuation_when_self,
         }
     }
 }
@@ -969,11 +989,7 @@ impl VoiceUi {
 
     /// Someone's "User Volume" (percent, 100 unless changed).
     pub fn user_volume(&self, user: Id) -> f32 {
-        self.saved_volume(user).clamp(0.0, f32::from(voice::volume_limit()))
-    }
-
-    fn saved_volume(&self, user: Id) -> f32 {
-        self.prefs.user_volumes.get(&user.0).copied().unwrap_or(100.0)
+        self.prefs.call_sound_mixer.effective_user_volume(self.prefs.user_volumes.get(&user.0).copied(), f32::from(voice::volume_limit()))
     }
 
     pub fn locally_muted(&self, user: Id) -> bool {
@@ -993,7 +1009,7 @@ impl VoiceUi {
         if self.locally_muted(user) {
             0.0
         } else {
-            self.saved_volume(user) / 100.0
+            self.user_volume(user) / 100.0
         }
     }
 }
@@ -1019,7 +1035,7 @@ impl RustCord {
     /// Discord's voice cue for `cue`, if sounds are on.
     pub fn voice_cue(&mut self, cue: crate::audio::Cue) {
         if self.voice_ui.prefs.sounds && self.prefs.sounds_allowed() && !self.prefs.muted_cues.iter().any(|c| c == cue.name()) {
-            self.audio.cue(cue, self.cue_volume());
+            self.audio.cue(cue, self.voice_ui.prefs.call_sound_mixer.call_cue_gain(self.voice_ui.prefs.output_volume / 100.0, self.prefs.notification_gain()));
         }
     }
 
@@ -1242,7 +1258,7 @@ impl RustCord {
         // Notifications → Sounds: Incoming Ring, and the switch for all sounds.
         let ring = ring.filter(|c| *c != crate::audio::Cue::Ringing || self.prefs.quiet.calls || !self.prefs.quiet.now());
         let ring = ring.filter(|c| self.prefs.sounds_allowed() && (*c != crate::audio::Cue::Ringing || self.prefs.sound_ring) && !self.prefs.muted_cues.iter().any(|m| m == c.name()));
-        self.audio.set_ring(ring, self.cue_volume());
+        self.audio.set_ring(ring, self.voice_ui.prefs.call_sound_mixer.ringtone_gain(self.voice_ui.prefs.output_volume / 100.0, self.prefs.notification_gain()));
         self.check_alone();
     }
 
@@ -1487,10 +1503,9 @@ impl RustCord {
     /// Set someone's "User Volume" (percent); applied to the call at once, saved on `save`.
     pub fn set_user_volume(&mut self, user: Id, percent: f32, save: bool) {
         let percent = percent.clamp(0.0, f32::from(voice::volume_limit()));
-        if (percent - 100.0).abs() < 0.5 {
-            self.voice_ui.prefs.user_volumes.remove(&user.0);
-        } else {
-            self.voice_ui.prefs.user_volumes.insert(user.0, percent);
+        match self.voice_ui.prefs.call_sound_mixer.stored_user_volume(percent, f32::from(voice::volume_limit())) {
+            Some(v) => { self.voice_ui.prefs.user_volumes.insert(user.0, v); }
+            None => { self.voice_ui.prefs.user_volumes.remove(&user.0); }
         }
         self.backend.send(Command::VoiceUserVolume { user, volume: self.voice_ui.playback_gain(user) });
         if save {
@@ -1620,9 +1635,9 @@ impl RustCord {
             self.backend.send(Command::SubscribeGuild(guild));
         }
         // Saved per-person volumes and local mutes ride along with every call.
-        let people: HashSet<u64> = self.voice_ui.prefs.user_volumes.keys().chain(self.voice_ui.prefs.local_mutes.iter()).copied().collect();
-        for user in people {
-            self.backend.send(Command::VoiceUserVolume { user: Id(user), volume: self.voice_ui.playback_gain(Id(user)) });
+        let participants: Vec<u64> = self.store.voice.get(&channel).map(|v| v.iter().map(|s| s.0).collect()).unwrap_or_default();
+        for (user, volume) in self.voice_ui.prefs.call_sound_mixer.join_gains(&participants, &self.voice_ui.prefs.user_volumes, &self.voice_ui.prefs.local_mutes, f32::from(voice::volume_limit())) {
+            self.backend.send(Command::VoiceUserVolume { user: Id(user), volume });
         }
         log::info!("voice: joining channel {channel} (mute {} deaf {})", self.self_mute, self.self_deaf);
         self.backend.send(Command::VoiceState { guild, channel: Some(channel), mute: self.self_mute || self.self_deaf, deaf: self.self_deaf });
@@ -2088,6 +2103,9 @@ impl RustCord {
                 let people = self.store.voice.get(&v.channel).map_or(0, Vec::len);
                 if people <= 25 {
                     let (channel, joined) = (v.channel, matches!(e, voice::VoiceEvent::UserJoined(_)));
+                    if joined {
+                        self.backend.send(Command::VoiceUserVolume { user: Id(user), volume: self.voice_ui.playback_gain(Id(user)) });
+                    }
                     self.voice_cue(if joined { crate::audio::Cue::UserJoin } else { crate::audio::Cue::UserLeave });
                     self.narrate(channel, Id(user), joined);
                 }

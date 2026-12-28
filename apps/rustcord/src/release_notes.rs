@@ -32,24 +32,23 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.9",
+    version: "0.4.62-fork.10",
     date: (2026, 12, 29),
     sections: &[
         Section {
             kind: Kind::New,
             changes: &[
-                ("Plugins can decorate voice rows.", "Plugin API v2 adds voice decoration with settings; the voice-tags example shows server tags and elapsed time."),
-                ("Eight new voice effect presets.", "More built-in voice styles to pick from, alongside the existing effects."),
-                ("Claim quest rewards in the app.", "Finished quests can be claimed from the Quests page, and QuestHelper reminds you about unclaimed rewards."),
-                ("Push-to-talk, properly set up.", "A settings panel for push-to-talk, with a release delay and a separate push-to-mute key."),
+                ("Attenuation for other apps.", "On Windows, other applications can lower while people in the call talk, then restore."),
+                ("Default User Volume and call sounds.", "New people start at your chosen volume; ringtone and call cues have their own sliders."),
             ],
         },
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Voice channel timer matches Discord.", "The header timer reads Discord's session start time, and per-person timers are gone."),
-                ("Quest claim captcha stays in the app.", "When Discord asks for a captcha to claim a reward, solve it in RustCord and the claim is sent again."),
-                ("Voice Tags stays on.", "The bundled plugin no longer disables itself in a real voice list, and plugin errors say why."),
+                ("Echo tail and loud Voice Isolation.", "The wind-like tail after you stop talking is ducked, and loud speech no longer crackles."),
+                ("Studio is an open microphone.", "Studio bypasses input sensitivity in calls and the mic test; push-to-talk still wins."),
+                ("Copy Text copies embeds.", "Embed and forwarded text copies properly, and empty copies no longer fail silently."),
+                ("Go Live audio failures warn you.", "If stream audio cannot be captured, RustCord says so and offers retry or continue."),
             ],
         },
     ],

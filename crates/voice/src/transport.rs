@@ -868,6 +868,12 @@ pub(crate) async fn run(
     let mut sent_video = crate::sent_clock::SentClock::new(90_000);
     let mut next_clock_report = Instant::now();
     let mut mixer = crate::mixer::Mixer::default();
+    // Discord Attenuation (Windows): other applications lowered while people
+    // talk, restored exactly when the call ends (Drop) or the toggle goes off.
+    #[cfg(target_os = "windows")]
+    let ducker = crate::attenuation::DuckerThread::new();
+    #[cfg(target_os = "windows")]
+    let mut ducker_config = crate::attenuation::Config::default();
     let tls = tls_connector()?;
     emit(Status::Connecting);
     let mut ws = connect(
@@ -1375,6 +1381,15 @@ pub(crate) async fn run(
                     // Watched Go Live audio joins the participants' voices, lower while
                     // one of them is heard talking ("Stream Attenuation").
                     let talking = mixer.heard_speaking(&control.user_volumes);
+                    #[cfg(target_os = "windows")]
+                    {
+                        let config = crate::settings::app_attenuation();
+                        if config != ducker_config {
+                            ducker_config = config;
+                            ducker.set_config(config);
+                        }
+                        ducker.tick(talking, local_activity > 0);
+                    }
                     if let Some(frame) = streams.mix(frame, true, stalled, talking) {
                         // A full playback queue drops this frame rather than stalling the clock.
                         let _ = playback.try_send(frame);

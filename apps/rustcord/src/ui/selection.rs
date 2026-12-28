@@ -98,6 +98,11 @@ enum Granularity {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Endpoint {
     block: Id,
+    /// The message the block belongs to. Block ids already carry it,
+    /// but naming it here keeps a selection tied to its message when
+    /// the list scrolls: a block is only the selection's again when
+    /// both match, never a same-id block of another message.
+    group: u64,
     index: usize,
 }
 
@@ -114,6 +119,14 @@ struct State {
     /// The pass it was last drawn in: a list that went away starts afresh.
     pass: u64,
     selection: Option<Selection>,
+    /// The selected text as last resolved while both ends were drawn.
+    /// Scrolling a selected message out of the list's window takes its
+    /// blocks away, not the selection: the highlight returns with the
+    /// message, and Ctrl+C meanwhile copies this instead of nothing.
+    snapshot: String,
+    /// The ends and mode `snapshot` was taken from, so it is only
+    /// rebuilt when the selection actually moves (or on Ctrl+C).
+    snapshot_key: Option<(Endpoint, Endpoint, Granularity)>,
     last_press: Option<(f64, Pos2, u8)>,
     /// The input time last applied, so a discarded extra pass of the same
     /// frame doesn't apply the same press twice.
@@ -223,6 +236,8 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
         state.last_time = Some(time);
         if escape {
             state.selection = None;
+            state.snapshot.clear();
+            state.snapshot_key = None;
             state.last_press = None;
         }
 
@@ -239,6 +254,8 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
                         && !blocks.iter().any(|b| b.rect().contains(pos)))
                 {
                     state.selection = None;
+                    state.snapshot.clear();
+                    state.snapshot_key = None;
                     state.last_press = None;
                 } else {
                     let count = next_click_count(state.last_press, time, pos);
@@ -248,9 +265,12 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
                         3 => Granularity::Line,
                         _ => Granularity::Char,
                     };
+                    state.snapshot.clear();
+                    state.snapshot_key = None;
                     state.selection = nearest_point(&blocks, pos).map(|(block, index)| {
                         let point = Endpoint {
                             block: blocks[block].id,
+                            group: blocks[block].group,
                             index,
                         };
                         Selection {
@@ -270,6 +290,7 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
                     if let Some((block, index)) = nearest_point(&blocks, pos) {
                         selection.focus = Endpoint {
                             block: blocks[block].id,
+                            group: blocks[block].group,
                             index,
                         };
                     }
@@ -281,13 +302,11 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
         }
     }
 
+    // An end scrolled out of the window resolves to nothing this frame;
+    // the selection itself is kept (see `State::snapshot`), so scrolling
+    // back shows it again on the same messages. Only a press elsewhere
+    // or Escape ends it.
     let resolved = state.selection.as_ref().and_then(|s| resolve(s, &blocks));
-    if state.selection.is_some()
-        && resolved.is_none()
-        && !state.selection.as_ref().is_some_and(|s| s.dragging)
-    {
-        state.selection = None;
-    }
 
     if let Some((start_block, start_index, end_block, end_index)) = resolved {
         let color = ui.visuals().selection.bg_fill;
@@ -301,11 +320,17 @@ pub(super) fn finish(ui: &Ui, view: u64, list_rect: Rect) {
                 ui.painter().set(block.slot, Shape::Vec(shapes));
             }
         }
-        if copy {
-            let text = selected_text(&blocks, start_block, start_index, end_block, end_index);
-            if !text.is_empty() {
-                ui.ctx().copy_text(text);
-            }
+        let key = state.selection.as_ref().map(|s| (s.origin, s.focus, s.mode));
+        if copy || state.snapshot_key != key {
+            state.snapshot = selected_text(&blocks, start_block, start_index, end_block, end_index);
+            state.snapshot_key = key;
+        }
+    }
+    if copy && state.selection.is_some() {
+        // Fresh text while both ends are drawn, the snapshot while one
+        // is scrolled away; never an empty copy over the clipboard.
+        if let Some(text) = copy_payload(&state.snapshot) {
+            ui.ctx().copy_text(text);
         }
     }
 
@@ -416,10 +441,18 @@ fn line_bounds(text: &str, char_index: usize) -> Range<usize> {
     start..end
 }
 
+/// What Ctrl+C copies from a selection: its text, or nothing at all
+/// when there is none, so an empty selection never empties the
+/// clipboard over whatever was there.
+fn copy_payload(snapshot: &str) -> Option<String> {
+    (!snapshot.is_empty()).then(|| snapshot.to_string())
+}
+
 /// The selected range in character offsets, expanded for words or lines.
 fn resolve(selection: &Selection, blocks: &[TextBlock]) -> Option<(usize, usize, usize, usize)> {
-    let origin_block = blocks.iter().position(|b| b.id == selection.origin.block)?;
-    let focus_block = blocks.iter().position(|b| b.id == selection.focus.block)?;
+    let at = |end: &Endpoint| blocks.iter().position(|b| b.id == end.block && b.group == end.group);
+    let origin_block = at(&selection.origin)?;
+    let focus_block = at(&selection.focus)?;
     let origin_index = selection
         .origin
         .index
@@ -649,6 +682,41 @@ mod tests {
             next_click_count(Some((0.0, at, 1)), 0.1, egui::pos2(30.0, 10.0)),
             1
         );
+    }
+
+    fn whole_block(id: Id, group: u64, text: &str) -> TextBlock {
+        TextBlock {
+            id,
+            group,
+            line: Some(group),
+            what: What::Whole(Rect::from_min_size(egui::pos2(0.0, group as f32 * 20.0), egui::vec2(10.0, 10.0)), text.to_string()),
+            slot: egui::layers::ShapeIdx(0),
+            clip: Rect::EVERYTHING,
+        }
+    }
+
+    #[test]
+    fn a_selection_keeps_its_message_identity_across_scroll() {
+        // Two messages whose blocks share an id: the selection belongs
+        // to the second message and must resolve there, not to the
+        // first block that happens to carry the id.
+        let id = Id::new("shared");
+        let blocks = vec![whole_block(id, 11, "first"), whole_block(id, 22, "second")];
+        let selection = Selection {
+            origin: Endpoint { block: id, group: 22, index: 0 },
+            focus: Endpoint { block: id, group: 22, index: 1 },
+            mode: Granularity::Char,
+            dragging: false,
+        };
+        assert_eq!(resolve(&selection, &blocks), Some((1, 0, 1, 1)));
+        // Scrolled away, its blocks are simply not drawn: resolving
+        // fails for now, and the snapshot is what Ctrl+C copies until
+        // the message scrolls back and resolves again.
+        assert_eq!(resolve(&selection, &blocks[..1]), None);
+        assert_eq!(copy_payload("second").as_deref(), Some("second"));
+        // An empty selection copies nothing, never an empty string
+        // over the clipboard.
+        assert_eq!(copy_payload(""), None);
     }
 
     #[test]

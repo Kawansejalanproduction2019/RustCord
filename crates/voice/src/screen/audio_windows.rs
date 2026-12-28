@@ -9,6 +9,7 @@
 // its cause goes to the log; a shared window brings its own application's sound only; one
 // application by name for the MicSoundboard plugin ([`OneApp`]).
 use crate::screen::{AudioChunk, MAX_AUDIO_SAMPLES};
+use crate::audio_status;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,6 +25,8 @@ use tokio::sync::mpsc::Sender;
 pub(super) struct Audio {
     thread: Option<std::thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    /// This capture's share-audio status generation (see `audio_status`).
+    generation: u64,
 }
 
 #[cfg(target_os = "windows")]
@@ -33,7 +36,8 @@ impl Audio {
         ready: Arc<AtomicBool>,
         audio_epoch: Arc<AtomicU64>,
         app: Option<u32>,
-    ) -> Result<Self, &'static str> {
+        generation: u64,
+    ) -> Result<Self, String> {
         // The loopback has its own stop flag: a failed loopback ends only the shared audio.
         let own_stop = Arc::new(AtomicBool::new(false));
         let input = Samples {
@@ -42,30 +46,43 @@ impl Audio {
             ready,
             epoch: audio_epoch,
             failed: Arc::new(AtomicBool::new(false)),
+            status_generation: generation,
         };
         let (started, result) = std::sync::mpsc::sync_channel(1);
+        // The native cause, kept so a start failure reports it instead of a generic
+        // "could not start" (the UI warning is only as good as this reason).
+        let (failed, failure) = std::sync::mpsc::sync_channel::<String>(1);
         let thread = std::thread::Builder::new()
             .name("rustcord-stream-audio".into())
             .spawn(move || {
                 if let Err(error) = native::run(&input, started, app) {
                     // A share that ends while capture is starting also ends here: only a
-                    // failure is logged.
+                    // failure is logged and published. A mid-stream failure is published
+                    // too: the share carries on, and the user must hear that its audio
+                    // stopped instead of finding out from viewers (#665).
                     let ended = input.stop.load(Ordering::Acquire) || input.send.is_closed();
                     if input.failed.load(Ordering::Acquire) || !ended {
                         log::warn!("Go Live: system audio stopped ({error})");
+                        let reason = format!("system audio capture stopped ({error})");
+                        audio_status::failed(generation, reason.clone());
+                        let _ = failed.try_send(reason);
                     }
                     native::abort(&input);
                 }
             })
-            .map_err(|_| "System audio worker could not start")?;
-        let audio = Self {
-            thread: Some(thread),
-            stop: own_stop,
-        };
-        result
-            .recv_timeout(std::time::Duration::from_secs(4))
-            .map_err(|_| "System audio could not start")?;
-        Ok(audio)
+            .map_err(|_| "System audio worker could not start".to_string())?;
+        let audio = Self { thread: Some(thread), stop: own_stop, generation };
+        match result.recv_timeout(std::time::Duration::from_secs(4)) {
+            Ok(()) => {
+                audio_status::live(generation);
+                Ok(audio)
+            }
+            // The worker ended before delivering: its own cause, when it gave one.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(failure
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .unwrap_or_else(|_| "System audio could not start".to_string())),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("System audio could not start in time".to_string()),
+        }
     }
 }
 
@@ -95,6 +112,8 @@ impl Drop for Audio {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Keeps a published failure visible; only a healthy capture becomes Stopped.
+        audio_status::stopped(self.generation);
     }
 }
 
@@ -125,7 +144,8 @@ impl OneApp {
         ready: Arc<AtomicBool>,
         epoch: Arc<AtomicU64>,
     ) -> Result<Self, &'static str> {
-        let input = Samples { send, stop: stop.clone(), ready, epoch, failed: Arc::new(AtomicBool::new(false)) };
+        // Not a share: generation 0 never matches a published share status.
+        let input = Samples { send, stop: stop.clone(), ready, epoch, failed: Arc::new(AtomicBool::new(false)), status_generation: 0 };
         let app = app.to_string();
         let thread = std::thread::Builder::new()
             .name("rustcord-app-sound".into())
@@ -698,6 +718,9 @@ mod native {
                 Ok(()) => {}
                 Err(error) if started.is_some() && !input.stopped() => {
                     log::warn!("Go Live: the shared application's sound can't be captured alone ({error}), so every application is heard");
+                    // Broader than asked is the user's business too: other
+                    // applications' sounds are now in their stream.
+                    audio_status::degraded(input.status_generation, "the shared application's sound could not be captured alone, so every application except RustCord is heard".to_string());
                     return exclude_tree(input, started);
                 }
                 Err(error) => return Err(error),
@@ -1434,6 +1457,7 @@ mod native {
                 ready: Arc::new(AtomicBool::new(true)),
                 epoch: Arc::new(AtomicU64::new(0)),
                 failed: Arc::new(AtomicBool::new(false)),
+                status_generation: 0,
             };
             let (started, start) = sync_channel(1);
             let worker = {
@@ -1581,6 +1605,8 @@ struct Samples {
     ready: Arc<AtomicBool>,
     epoch: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
+    /// Share-audio status generation; 0 when this is not a share (OneApp).
+    status_generation: u64,
 }
 
 impl Samples {
@@ -1645,6 +1671,7 @@ mod tests {
             ready: Arc::new(AtomicBool::new(false)),
             epoch: Arc::new(AtomicU64::new(7)),
             failed: Arc::new(AtomicBool::new(false)),
+            status_generation: 0,
         };
         assert!(!samples.push_at(&[0.25, -0.25], 7));
         assert!(receive.try_recv().is_err());

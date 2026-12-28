@@ -11,6 +11,7 @@
 
 use super::SizedOffScreen;
 use crate::app::{RustCord, SettingsTab};
+
 use crate::style::{icon, icon_font, overlay, rgba, Theme};
 use discord::model::{permissions, Id};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CursorIcon, FontId, Frame, Margin, Order, Rect, Rounding, Sense, Stroke, Ui};
@@ -103,6 +104,8 @@ enum Act {
     MessagePreviews(Id),
     StreamSettings,
     UserVolume(Id, f32, bool),
+    /// Forget their saved volume: back to the default for a new person.
+    ResetUserVolume(Id),
     StreamVolume(Id, f32, bool),
     StreamMute(Id),
     StreamAttenuation,
@@ -111,6 +114,7 @@ enum Act {
     StopStreaming,
     StreamQuality(voice::StreamQuality),
     StreamAudio,
+    StreamAudioChoice(crate::golive::AudioChoice),
     StreamStatistics,
     StreamFullscreen(Id),
     /// Stream Zoom and Fit stream to container: (streamer, zoom, cover).
@@ -659,7 +663,7 @@ impl RustCord {
                 let perm = |p: u64| gid.is_some_and(|g| self.store.has_perm(g, p));
                 let flags = self.store.voice_flags_in(channel, uid);
                 (
-                    Some((uid, Some(uid) == me, self.voice_ui.user_volume(uid), self.voice_ui.locally_muted(uid), flags)),
+                    Some((uid, Some(uid) == me, self.voice_ui.user_volume(uid), self.voice_ui.locally_muted(uid), flags, self.voice_ui.prefs.user_volumes.contains_key(&uid.0))),
                     (perm(permissions::MUTE_MEMBERS), perm(permissions::DEAFEN_MEMBERS), perm(permissions::MOVE_MEMBERS)),
                 )
             }
@@ -975,6 +979,15 @@ impl RustCord {
                                 if check_row(ui, &t, "Share Stream Audio", own.audio).clicked() {
                                     acts.push(Act::StreamAudio);
                                 }
+                                if let Some(notice) = &own.audio_notice {
+                                    separator(ui, &t);
+                                    ui.label(egui::RichText::new(&notice.message).size(12.0).color(t.danger));
+                                    for choice in notice.choices {
+                                        if item_row(ui, &t, None, choice.label(), false).clicked() {
+                                            acts.push(Act::StreamAudioChoice(*choice));
+                                        }
+                                    }
+                                }
                             });
                             if !on_quality && eframe::pointer_over(ui, ui.min_rect()) {
                                 clear_sub = true;
@@ -1013,7 +1026,7 @@ impl RustCord {
                             }
                         }
                         VoiceMenuKind::User(..) => {
-                            let Some((uid, is_me, vol, local_mute, flags)) = user_ctx else { return };
+                            let Some((uid, is_me, vol, local_mute, flags, volume_saved)) = user_ctx else { return };
                             if item_row(ui, &t, None, "Profile", false).clicked() {
                                 acts.push(Act::Profile(uid));
                             }
@@ -1036,6 +1049,11 @@ impl RustCord {
                                 let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_user_vol", uid.0)), "User Volume", &mut v, f32::from(voice::volume_limit()));
                                 if changed || done {
                                     acts.push(Act::UserVolume(uid, v, done));
+                                }
+                                // Only while they have a volume of their own:
+                                // resetting forgets it, back to the default.
+                                if volume_saved && item_row(ui, &t, None, "Reset User Volume", false).clicked() {
+                                    acts.push(Act::ResetUserVolume(uid));
                                 }
                                 if let Some(mut v) = stream_volume {
                                     let (changed, done) = slider_row(ui, &t, egui::Id::new(("vm_stream_vol", uid.0)), "Stream Volume", &mut v, f32::from(voice::volume_limit()));
@@ -1360,11 +1378,21 @@ impl RustCord {
                 }
                 Act::StreamQuality(quality) => self.set_own_stream_quality(quality),
                 Act::StreamAudio => self.toggle_own_stream_audio(),
+                Act::StreamAudioChoice(c) => self.answer_audio_notice(c),
                 Act::StreamStatistics => {
                     self.voice_ui.prefs.stream_statistics = !statistics;
                     self.voice_ui.changed();
                 }
                 Act::UserVolume(uid, v, done) => self.set_user_volume(uid, v, done),
+                Act::ResetUserVolume(uid) => {
+                    if super::call_sound_mixer::CallSoundMixer::reset_user_volume(&mut self.voice_ui.prefs.user_volumes, uid.0) {
+                        // Their gain now, which is the default once the
+                        // mixer is stored (100 % until then), or 0 while
+                        // muted for you.
+                        self.backend.send(crate::backend::Command::VoiceUserVolume { user: uid, volume: self.voice_ui.playback_gain(uid) });
+                        self.voice_ui.changed();
+                    }
+                }
                 Act::StreamVolume(uid, v, done) => self.set_watch_volume(uid, v / 100.0, done),
                 Act::StreamView(uid, zoom, cover) => self.set_watch_view(uid, zoom, cover),
                 Act::StreamFullscreen(uid) => {

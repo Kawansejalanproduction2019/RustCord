@@ -37,6 +37,10 @@
 //! # }
 //! ```
 mod activity;
+mod attenuation;
+#[path = "screen/audio_status.rs"]
+mod audio_status;
+pub use audio_status::{State as StreamAudioState, Status as StreamAudioStatus, snapshot as stream_audio_status};
 mod agc;
 mod audio;
 // (macOS shares no device's sound.)
@@ -57,6 +61,7 @@ mod limiter;
 mod effects;
 pub use effects::{VoiceEffects, set_voice_effects};
 pub use limiter::{set_volume_limit, volume_limit};
+pub use settings::studio_open_mic;
 mod presentation;
 mod regions;
 mod screen;

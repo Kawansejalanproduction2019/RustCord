@@ -5,10 +5,11 @@
 //! `stream_playout` and mixes it with the participants' voices. RustCord's call starts before
 //! any stream and streams come and go, so each watch registers an input here instead.
 use crate::{Frame, PlaybackFrame, Stereo, both, stream_playout::Playout};
+
 use std::{
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
@@ -18,11 +19,6 @@ use std::{
 /// (the audio worker's 5 ms poll, its ring buffer and the device's shared-mode buffer).
 /// Video presentation follows the stream's audio by this much.
 const OUTPUT_LATENCY: Duration = Duration::from_millis(40);
-
-/// "Stream Attenuation" moves this far toward its target each 20 ms tick: down within
-/// about 60 ms when someone starts talking, back up over about half a second.
-const ATTENUATION_ATTACK: f32 = 0.5;
-const ATTENUATION_RELEASE: f32 = 0.1;
 
 struct Input {
     id: u64,
@@ -36,9 +32,9 @@ struct Input {
 pub(crate) struct StreamMix {
     inputs: Mutex<Vec<Input>>,
     next_id: AtomicU64,
-    /// How much the streams are lowered right now (`f32` bits, 0.0: not at all). Only the
-    /// call loop's tick reads and writes it.
-    lowered: AtomicU32,
+    /// How much the streams are lowered right now. Only the call loop's tick reads
+    /// and writes it.
+    lowered: Mutex<crate::attenuation::Ramp>,
 }
 
 /// Removes its input from the mix when dropped (the watch ended).
@@ -109,13 +105,8 @@ impl StreamMix {
         }
         let streams = crate::settings::streams();
         let target = if talking && voices > 0.0 { crate::settings::stream_attenuation() } else { 0.0 };
-        let from = f32::from_bits(self.lowered.load(Ordering::Relaxed));
-        let rate = if target > from { ATTENUATION_ATTACK } else { ATTENUATION_RELEASE };
-        let mut to = from + (target - from) * rate;
-        if (to - target).abs() < 0.001 {
-            to = target;
-        }
-        self.lowered.store(to.to_bits(), Ordering::Relaxed);
+        // The same attack/release ramp as application attenuation, so both feel alike.
+        let (from, to) = self.lowered.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tick(target);
         let step = (to - from) / 960.0;
         let mut output = call;
         let boost = crate::volume_limit() > 200;

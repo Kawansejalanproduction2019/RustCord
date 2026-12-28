@@ -8,8 +8,11 @@
 //! crate's `start_stream` / `watch_stream`). STREAM_UPDATE lists viewers;
 //! STREAM_DELETE ends it. Who is live comes from `self_stream` in voice states.
 
+mod audio_status;
 mod overlay;
 pub mod presets;
+
+pub use audio_status::{AudioChoice, AudioNotice, ShareAudioState};
 
 use crate::app::RustCord;
 use crate::backend::Command;
@@ -149,6 +152,8 @@ pub struct GoLive {
     requested_at: Instant,
     /// Your own picture on your tile.
     preview: LivePicture,
+    /// Share-audio failure warning state (#665): warns once per episode.
+    audio_watch: audio_status::AudioWatch,
 }
 
 impl GoLive {
@@ -166,6 +171,8 @@ impl GoLive {
 pub(crate) struct OwnStream {
     pub quality: voice::StreamQuality,
     pub audio: bool,
+    /// The share-audio warning to show on this stream's menu, if unanswered (#665).
+    pub audio_notice: Option<AudioNotice>,
     /// It has started: there is something to change.
     pub up: bool,
     /// The quality a new resolution or frame rate is picked into.
@@ -759,6 +766,7 @@ impl RustCord {
             viewers: Vec::new(),
             requested_at: Instant::now(),
             preview: LivePicture::default(),
+            audio_watch: audio_status::AudioWatch::default(),
         });
     }
 
@@ -800,6 +808,7 @@ impl RustCord {
         Some(OwnStream {
             quality,
             audio,
+            audio_notice: g.audio_watch.notice().cloned(),
             up: g.connected && g.handle.is_some(),
             base: adjustable_quality(self.voice_ui.prefs.stream_preset, quality),
             premium: self.stream_premium(),
@@ -829,6 +838,39 @@ impl RustCord {
         self.voice_ui.prefs.mute_stream_audio = !audio;
         self.voice_ui.changed();
         self.change_go_live(source, quality, audio);
+    }
+
+    /// The voice crate's share-audio status for the running stream (#665): a new
+    /// failure/degradation episode toasts once and stays on the stream's menu
+    /// (`OwnStream::audio_notice`) until answered or the audio recovers.
+    /// Integration (another lane owns `voice::lib`): re-export the voice status
+    /// there and poll it from `streams_tick`, mapping its state/episode/reason
+    /// onto this call.
+    pub fn on_stream_audio_status(&mut self, state: ShareAudioState, episode: u64, reason: Option<&str>) {
+        let Some(g) = self.go_live.as_mut() else { return };
+        if let Some(notice) = g.audio_watch.observe(g.audio, state, episode, reason) {
+            self.toast(notice.message, true);
+        }
+    }
+
+    /// Answer the share-audio warning. Continuing without audio also mutes stream
+    /// audio for the next stream, as the menu toggle does; retrying restarts the
+    /// process-loopback capture (never whole-device loopback, which would echo the
+    /// call into the stream). The menu rows call this with the notice's choices.
+    #[allow(dead_code)] // Until the stream menu renders the notice choices.
+    pub(crate) fn answer_audio_notice(&mut self, choice: AudioChoice) {
+        let Some((source, quality)) = self.go_live.as_ref().map(|g| (g.source.clone(), g.quality)) else { return };
+        if let Some(g) = self.go_live.as_mut() {
+            g.audio_watch.acknowledge();
+        }
+        match choice {
+            AudioChoice::ContinueWithoutAudio => {
+                self.voice_ui.prefs.mute_stream_audio = true;
+                self.voice_ui.changed();
+                self.change_go_live(source, quality, false);
+            }
+            AudioChoice::RetryAudio => self.change_go_live(source, quality, true),
+        }
     }
 
     pub fn stop_go_live(&mut self) {
@@ -1217,6 +1259,18 @@ impl RustCord {
 
     /// Setup timeouts and new video frames; cheap, every frame.
     pub fn streams_tick(&mut self) {
+        if self.go_live.is_some() {
+            let s = voice::stream_audio_status();
+            let state = match s.state {
+                voice::StreamAudioState::NotRequested => ShareAudioState::NotRequested,
+                voice::StreamAudioState::Starting => ShareAudioState::Starting,
+                voice::StreamAudioState::Live => ShareAudioState::Live,
+                voice::StreamAudioState::Degraded => ShareAudioState::Degraded,
+                voice::StreamAudioState::Failed => ShareAudioState::Failed,
+                voice::StreamAudioState::Stopped => ShareAudioState::Stopped,
+            };
+            self.on_stream_audio_status(state, s.episode, s.reason.as_deref());
+        }
         // The desktop's picker closes when you leave or change calls; else it may have answered.
         if self.golive_ui.picking.as_ref().is_some_and(|p| self.voice.as_ref().is_none_or(|v| v.channel != p.channel)) {
             self.golive_ui.picking = None;
@@ -2750,7 +2804,7 @@ mod tests {
     #[test]
     fn the_stream_menu_locks_what_you_cant_stream_at() {
         let q = |max_height, fps| voice::StreamQuality { max_height, fps };
-        let stream = |premium, tier| OwnStream { quality: q(720, 30), audio: true, up: true, base: q(720, 30), premium, tier };
+        let stream = |premium, tier| OwnStream { quality: q(720, 30), audio: true, audio_notice: None, up: true, base: q(720, 30), premium, tier };
         assert_eq!(stream(0, None).needs(q(720, 30)), None);
         assert_eq!(stream(0, None).needs(q(720, 60)), Some(stream_quality_needs(720)));
         assert_eq!(stream(0, Some(1)).needs(q(1080, 30)), Some(stream_quality_needs(1080)));

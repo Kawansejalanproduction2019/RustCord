@@ -5,7 +5,7 @@
 
 use super::button::{Button, Size};
 use super::plugin_search::{self, Filter, Hit, Place, Section};
-use super::settings::{heading, note, open_folder, setting_widget};
+use super::settings::{heading, note, number_setting_slider, open_folder, setting_widget, setting_widget_enabled};
 use super::soundboard::MicApps;
 use super::toggle_switch;
 use crate::app::RustCord;
@@ -429,12 +429,38 @@ fn plugin_window(ctx: &egui::Context, t: &Theme, i: usize, e: &Entry, words: &[S
                 custom_rpc_form(ui, t, i, e, words, asked);
                 return;
             }
+            // VoiceEffects: a named preset overrides every Custom control
+            // (options() ignores them), so show them greyed and say why
+            // instead of letting them look live. The preset picker itself
+            // always stays changeable.
+            let voice_preset = (e.meta.id == rencord::plugins::voice_effects::ID).then(|| e.settings.text("preset"));
+            let custom_live = voice_preset.as_deref().is_none_or(rencord::plugins::voice_effects::preset_uses_custom_controls);
             for def in defs {
+                let enabled = custom_live || def.key == "preset";
                 let changed = if e.meta.id == rencord::plugins::mic_soundboard::ID && def.key == "appSource" {
                     mic_app_widget(ui, t, i, def, &e.settings.text(def.key), words, mic_apps)
                 } else {
-                    setting_widget(ui, t, i, def, e.settings.get(def.key), words)
+                    setting_widget_enabled(ui, t, i, def, e.settings.get(def.key), words, enabled)
                 };
+                if def.key == "preset" && !custom_live {
+                    if let Some(preset) = &voice_preset {
+                        let name = match &def.kind {
+                            rencord::SettingKind::Select { options, .. } => {
+                                options.iter().find(|(value, _)| *value == preset.as_str()).map_or(preset.as_str(), |(_, label)| *label)
+                            }
+                            _ => preset.as_str(),
+                        };
+                        ui.label(
+                            RichText::new(trf(
+                                "{preset} is on, so the Custom controls below are ignored. Choose Custom to change them.",
+                                &[("preset", &tr(name))],
+                            ))
+                            .size(12.5)
+                            .color(t.text_muted),
+                        );
+                        ui.add_space(8.0);
+                    }
+                }
                 if e.meta.id == "MessageFilter" {
                     if let Some(rules) = rencord::plugins::message_filter::rules(e) {
                         for &(key, line, error) in &rules.errors {
@@ -740,11 +766,19 @@ fn external_setting_widget(ui: &mut Ui, t: &Theme, salt: usize, setting: &rencor
             }
         }
         Kind::Number { min, max, .. } => {
-            let mut number = match current {
-                SettingValue::Number(number) => number,
+            let number = match current {
+                SettingValue::Number(number) if number.is_finite() => number,
                 _ => *min,
             };
-            if ui.add(egui::Slider::new(&mut number, *min..=*max).text(tr(&setting.label))).changed() {
+            let label = tr(&setting.label);
+            let job = egui::text::LayoutJob::simple(
+                label.to_string(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                t.header_primary,
+                f32::INFINITY,
+            );
+            let id = egui::Id::new(("external_number_setting", salt, &setting.key));
+            if let Some(number) = number_setting_slider(ui, t, id, job, label, number, *min, *max, true) {
                 out = Some(SettingValue::Number(number));
             }
         }

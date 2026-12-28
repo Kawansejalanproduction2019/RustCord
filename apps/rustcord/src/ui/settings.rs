@@ -73,66 +73,167 @@ fn value_text(v: &SettingValue) -> String {
 /// Generic widget for a declarative plugin setting. Returns the new value if changed.
 /// `words`: the plugin search's, tinted in its label and description.
 pub(super) fn setting_widget(ui: &mut Ui, t: &Theme, salt: usize, def: &SettingDef, current: SettingValue, words: &[String]) -> Option<SettingValue> {
-    let mut out = None;
-    let body = egui::TextStyle::Body.resolve(ui.style());
-    let label = |color: Color32| plugin_search::marked(t, crate::i18n::tr(def.label), words, false, body.clone(), color, f32::INFINITY);
-    match &def.kind {
-        SettingKind::Bool { .. } => {
-            let mut on = matches!(current, SettingValue::Bool(true));
-            ui.horizontal(|ui| {
-                if toggle_switch(ui, &mut on, t).changed() {
-                    out = Some(SettingValue::Bool(on));
-                }
-                ui.add_space(6.0);
-                ui.label(label(t.header_primary));
-            });
-        }
-        SettingKind::Text { multiline, placeholder, .. } => {
-            ui.label(label(t.header_primary));
-            let mut s = value_text(&current);
-            let r = if *multiline {
-                ui.add(TextEdit::multiline(&mut s).hint_text(*placeholder).desired_rows(3).desired_width(f32::INFINITY).code_editor())
-            } else {
-                ui.add(TextEdit::singleline(&mut s).hint_text(*placeholder).desired_width(f32::INFINITY))
-            };
-            if r.changed() {
-                out = Some(SettingValue::Text(s));
-            }
-        }
-        SettingKind::Number { min, max, .. } => {
-            let mut n = match current {
-                SettingValue::Number(n) => n,
-                _ => *min,
-            };
-            if ui.add(Slider::new(&mut n, *min..=*max).text(label(ui.visuals().text_color()))).changed() {
-                out = Some(SettingValue::Number(n));
-            }
-        }
-        SettingKind::Select { options, .. } => {
-            let cur = value_text(&current);
-            let cur_label = options.iter().find(|(v, _)| *v == cur).map(|(_, l)| *l).unwrap_or(cur.as_str());
-            ui.horizontal(|ui| {
-                ui.label(label(t.header_primary));
-                crate::ui::select::Select::from_id_salt(("setting", salt, def.key)).width(220.0).selected_text(cur_label).show_ui(ui, |ui| {
-                    for (value, label) in options.iter() {
-                        if crate::ui::select::option(ui, cur == *value, *label).clicked() {
-                            out = Some(SettingValue::Text(value.to_string()));
-                        }
+    setting_widget_enabled(ui, t, salt, def, current, words, true)
+}
+
+/// [`setting_widget`] that can be shown greyed and unchangeable (a control
+/// another setting currently overrides, say). The caller decides from the
+/// plugin id and the overriding value; this only renders the state.
+pub(super) fn setting_widget_enabled(
+    ui: &mut Ui,
+    t: &Theme,
+    salt: usize,
+    def: &SettingDef,
+    current: SettingValue,
+    words: &[String],
+    enabled: bool,
+) -> Option<SettingValue> {
+    // add_enabled_ui fades the whole row (custom paint included) and denies
+    // interaction, so toggles, selects and text fields all grey together.
+    ui.add_enabled_ui(enabled, |ui| {
+        let mut out = None;
+        let body = egui::TextStyle::Body.resolve(ui.style());
+        let label = |color: Color32| plugin_search::marked(t, crate::i18n::tr(def.label), words, false, body.clone(), color, f32::INFINITY);
+        match &def.kind {
+            SettingKind::Bool { .. } => {
+                let mut on = matches!(current, SettingValue::Bool(true));
+                ui.horizontal(|ui| {
+                    if toggle_switch(ui, &mut on, t).changed() {
+                        out = Some(SettingValue::Bool(on));
                     }
+                    ui.add_space(6.0);
+                    ui.label(label(t.header_primary));
                 });
-            });
-        }
-        SettingKind::Button => {
-            if Button::critical(def.label).size(Size::Sm).show(ui, t).clicked() {
-                out = Some(SettingValue::Bool(true));
+            }
+            SettingKind::Text { multiline, placeholder, .. } => {
+                ui.label(label(t.header_primary));
+                let mut s = value_text(&current);
+                let r = if *multiline {
+                    ui.add(TextEdit::multiline(&mut s).hint_text(*placeholder).desired_rows(3).desired_width(f32::INFINITY).code_editor())
+                } else {
+                    ui.add(TextEdit::singleline(&mut s).hint_text(*placeholder).desired_width(f32::INFINITY))
+                };
+                if r.changed() {
+                    out = Some(SettingValue::Text(s));
+                }
+            }
+            SettingKind::Number { min, max, .. } => {
+                let n = match current {
+                    SettingValue::Number(n) if n.is_finite() => n,
+                    _ => *min,
+                };
+                let id = egui::Id::new(("plugin_number_setting", salt, def.key));
+                if let Some(n) = number_setting_slider(ui, t, id, label(t.header_primary), crate::i18n::tr(def.label), n, *min, *max, enabled) {
+                    out = Some(SettingValue::Number(n));
+                }
+            }
+            SettingKind::Select { options, .. } => {
+                let cur = value_text(&current);
+                let cur_label = options.iter().find(|(v, _)| *v == cur).map(|(_, l)| *l).unwrap_or(cur.as_str());
+                ui.horizontal(|ui| {
+                    ui.label(label(t.header_primary));
+                    crate::ui::select::Select::from_id_salt(("setting", salt, def.key)).width(220.0).selected_text(cur_label).show_ui(ui, |ui| {
+                        for (value, label) in options.iter() {
+                            if crate::ui::select::option(ui, cur == *value, *label).clicked() {
+                                out = Some(SettingValue::Text(value.to_string()));
+                            }
+                        }
+                    });
+                });
+            }
+            SettingKind::Button => {
+                if Button::critical(def.label).size(Size::Sm).show(ui, t).clicked() {
+                    out = Some(SettingValue::Bool(true));
+                }
             }
         }
+        if !def.description.is_empty() {
+            ui.label(plugin_search::marked(t, crate::i18n::tr(def.description), words, false, FontId::proportional(12.0), t.text_muted, f32::INFINITY));
+        }
+        ui.add_space(8.0);
+        out
+    })
+    .inner
+}
+
+/// The step a numeric plugin setting moves in: whole units for the integer
+/// ranges plugins declare (dB, semitones, percent, counts), finer where the
+/// declared range itself is fractional (a 1.25x zoom, a 0..1 amount).
+pub(super) fn number_setting_step(min: f64, max: f64) -> f64 {
+    let span = (max - min).abs();
+    if min.fract() == 0.0 && max.fract() == 0.0 {
+        1.0
+    } else if span <= 2.0 {
+        0.01
+    } else if span <= 20.0 {
+        0.25
+    } else {
+        1.0
     }
-    if !def.description.is_empty() {
-        ui.label(plugin_search::marked(t, crate::i18n::tr(def.description), words, false, FontId::proportional(12.0), t.text_muted, f32::INFINITY));
+}
+
+/// A numeric setting's value as shown beside its label and in the bubble:
+/// signed on a range that crosses zero (+3 dB reads as a boost, -3 as a
+/// cut), decimals only as far as the step needs.
+pub(super) fn number_setting_text(value: f64, min: f64, max: f64) -> String {
+    let step = number_setting_step(min, max);
+    let decimals = if step >= 1.0 { 0 } else { 2 };
+    let mut text = format!("{value:.decimals$}");
+    if decimals > 0 && text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
     }
-    ui.add_space(8.0);
-    out
+    if min < 0.0 && max > 0.0 && value > 0.0 {
+        format!("+{text}")
+    } else {
+        text
+    }
+}
+
+/// A numeric plugin setting (built-in or external) in Discord's slider
+/// style: label and value on one line, the track under them. Returns the
+/// new value when it changes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn number_setting_slider(
+    ui: &mut Ui,
+    t: &Theme,
+    id: egui::Id,
+    label: egui::text::LayoutJob,
+    spoken_label: &str,
+    current: f64,
+    min: f64,
+    max: f64,
+    enabled: bool,
+) -> Option<f64> {
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+    let mut value = current.clamp(lo, hi) as f32;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let colour = if enabled && ui.is_enabled() { t.header_primary } else { t.text_muted };
+            ui.label(RichText::new(number_setting_text(value as f64, lo, hi)).font(bold_font(13.0)).color(colour));
+        });
+    });
+    let (track, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+    let step = number_setting_step(lo, hi) as f32;
+    let (changed, _) = super::voice_menu::paint_slider_range(
+        ui,
+        t,
+        id,
+        track,
+        &mut value,
+        lo as f32,
+        hi as f32,
+        step,
+        enabled,
+        spoken_label,
+        |v| number_setting_text(v as f64, lo, hi),
+    );
+    changed.then_some((value as f64).clamp(lo, hi))
 }
 
 fn swatch(ui: &mut Ui, [r, g, b, a]: [u8; 4]) {
@@ -5149,5 +5250,30 @@ fn plan_name(plan: &str) -> &'static str {
         "590665532894740483" => "Server Boost Monthly",
         "590665538238152709" => "Server Boost Yearly",
         _ => "Subscription",
+    }
+}
+
+#[cfg(test)]
+mod number_setting_tests {
+    use super::{number_setting_step, number_setting_text};
+
+    #[test]
+    fn integer_ranges_step_whole_and_fractional_ranges_finer() {
+        assert_eq!(number_setting_step(-12.0, 12.0), 1.0);
+        assert_eq!(number_setting_step(0.0, 100.0), 1.0);
+        assert_eq!(number_setting_step(1.0, 2000.0), 1.0);
+        assert_eq!(number_setting_step(1.25, 16.0), 0.25);
+        assert_eq!(number_setting_step(0.0, 1.0), 0.01);
+    }
+
+    #[test]
+    fn values_read_signed_only_across_zero() {
+        assert_eq!(number_setting_text(0.0, -12.0, 12.0), "0");
+        assert_eq!(number_setting_text(3.0, -12.0, 12.0), "+3");
+        assert_eq!(number_setting_text(-3.0, -12.0, 12.0), "-3");
+        assert_eq!(number_setting_text(50.0, 0.0, 100.0), "50");
+        assert_eq!(number_setting_text(3.0, 1.25, 16.0), "3");
+        assert_eq!(number_setting_text(3.25, 1.25, 16.0), "3.25");
+        assert_eq!(number_setting_text(0.5, 0.0, 1.0), "0.5");
     }
 }

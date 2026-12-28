@@ -1,11 +1,15 @@
 //! QuestHelper: reminds you when a finished quest's reward is waiting to be
-//! claimed, filtered by quest and reward kind. It never watches, plays,
-//! streams or claims anything for you: claiming stays an explicit click on
-//! the Quests page. The list itself comes from Discord's `GET /quests/@me`
-//! (see `discord::commerce`); this plugin only classifies and filters it.
+//! claimed, filtered by quest and reward kind. While it is on, RustCord
+//! checks the quest list after login and every half hour after that, so a
+//! reminder does not wait for the Quests page to be opened. It never
+//! watches, plays, streams or claims anything for you: claiming stays an
+//! explicit click on the Quests page. The list itself comes from Discord's
+//! `GET /quests/@me` (see `discord::commerce`); this plugin classifies and
+//! filters it and owns the check schedule.
 
 use crate::{Category, Plugin, PluginMeta, PluginSettings, SettingDef};
 use discord::commerce::{Quest, QuestList};
+use std::time::{Duration, Instant};
 
 pub const ID: &str = "QuestHelper";
 
@@ -130,6 +134,68 @@ pub fn reminders<'a>(list: &'a QuestList, filters: &Filters) -> Vec<&'a Quest> {
     list.quests.iter().filter(|q| claimable(q) && filters.matches(q)).collect()
 }
 
+/// How many rewards are waiting inside the filters: the Quests row's badge.
+pub fn claimable_count(list: &QuestList, filters: &Filters) -> usize {
+    reminders(list, filters).len()
+}
+
+/// The reward as a reminder names it ("700 Orbs", a decoration's name).
+/// Discord's own reward name first; the Orbs amount when it sent no name.
+pub fn reward_label(quest: &Quest) -> String {
+    match quest.reward() {
+        Some(reward) if !reward.messages.name.trim().is_empty() => reward.messages.name.clone(),
+        Some(reward) => match reward.orb_quantity.filter(|n| *n > 0) {
+            Some(n) => format!("{n} Orbs"),
+            None => "its reward".to_string(),
+        },
+        None => "its reward".to_string(),
+    }
+}
+
+/// Whether a claim failure is Discord demanding a captcha, which RustCord
+/// cannot answer on this path: the honest message names it and points at
+/// claiming in Discord itself instead of showing the raw error.
+pub fn claim_error_is_captcha(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("captcha")
+}
+
+/// How often QuestHelper re-checks while it is on. Quests finish over
+/// minutes, not seconds, so half an hour is soon enough without polling.
+pub const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// When the next quest check is due. `due` is asked every frame with
+/// whether checking is allowed right now (plugin on, logged in, online):
+/// the first allowed frame checks at once (login, or the plugin just
+/// switched on), then every [`CHECK_EVERY`]. Any frame where checking is
+/// not allowed (plugin off, logged out, another account connecting) resets
+/// the schedule, so the next allowed frame checks immediately and nothing
+/// is fetched while the plugin is off.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CheckSchedule {
+    next: Option<Instant>,
+}
+
+impl CheckSchedule {
+    pub fn due(&mut self, now: Instant, active: bool) -> bool {
+        if !active {
+            self.next = None;
+            return false;
+        }
+        if self.next.is_none_or(|next| now >= next) {
+            self.next = Some(now + CHECK_EVERY);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forget the schedule (the session ended): the next active frame
+    /// checks at once.
+    pub fn reset(&mut self) {
+        self.next = None;
+    }
+}
+
 pub struct QuestHelper;
 
 impl Plugin for QuestHelper {
@@ -137,7 +203,7 @@ impl Plugin for QuestHelper {
         PluginMeta {
             id: ID,
             name: ID,
-            description: "Reminds you when a finished quest's reward is waiting to be claimed, so it does not sit unclaimed. Choose which quest and reward kinds to hear about. It never watches, plays, streams or claims anything for you: claiming is still your own click on the Quests page.",
+            description: "Checks your quests after login and every 30 minutes while it is on, and reminds you when a finished quest's reward is waiting to be claimed, so it does not sit unclaimed. Choose which quest and reward kinds to hear about. It never watches, plays, streams or claims anything for you: claiming is still your own click on the Quests page.",
             authors: &["RustCord"],
             vencord_equivalent: None,
             default_enabled: false,
@@ -291,6 +357,45 @@ mod tests {
 
         let muted = Filters { remind: false, ..all };
         assert!(reminders(&list, &muted).is_empty());
+    }
+
+    #[test]
+    fn checks_run_at_once_then_every_half_hour_while_active() {
+        let start = Instant::now();
+        let mut schedule = CheckSchedule::default();
+        // Off or logged out: never due, however long passes.
+        assert!(!schedule.due(start, false));
+        assert!(!schedule.due(start + CHECK_EVERY * 4, false));
+        // First active frame (login, or just switched on): due at once.
+        assert!(schedule.due(start, true));
+        assert!(!schedule.due(start + Duration::from_secs(60), true));
+        assert!(!schedule.due(start + CHECK_EVERY - Duration::from_secs(1), true));
+        assert!(schedule.due(start + CHECK_EVERY, true));
+        // Switching off stops it; switching back on checks at once again,
+        // rather than waiting out the old schedule.
+        assert!(!schedule.due(start + CHECK_EVERY + Duration::from_secs(60), false));
+        assert!(schedule.due(start + CHECK_EVERY + Duration::from_secs(120), true));
+        // A session ending resets it the same way.
+        schedule.reset();
+        assert!(schedule.due(start + CHECK_EVERY + Duration::from_secs(180), true));
+    }
+
+    #[test]
+    fn reminders_name_the_reward_and_count_for_the_badge() {
+        let list = fixture();
+        assert_eq!(reward_label(&list.quests[0]), "700 Orbs");
+        assert_eq!(reward_label(&list.quests[3]), "Example code");
+        let all = Filters::default();
+        assert_eq!(claimable_count(&list, &all), 2);
+        assert_eq!(claimable_count(&list, &Filters { remind: false, ..all }), 0);
+        assert_eq!(claimable_count(&list, &Filters { orbs: false, ..all }), 1);
+    }
+
+    #[test]
+    fn captcha_claim_failures_are_recognised() {
+        assert!(claim_error_is_captcha("400: captcha-required"));
+        assert!(claim_error_is_captcha("{\"captcha_key\":[\"captcha-required\"]}"));
+        assert!(!claim_error_is_captcha("500: Internal Server Error"));
     }
 
     #[test]

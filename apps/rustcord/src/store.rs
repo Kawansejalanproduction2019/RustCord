@@ -509,10 +509,14 @@ pub struct Store {
     /// ChannelStatusStore): as Discord sent it, and as shown (custom emoji
     /// as `:name:`).
     pub voice_status: HashMap<Id, HashMap<Id, (String, String)>>,
-    /// Voice channels with a call going on (a start time), by server, from
-    /// CHANNEL_INFO and VOICE_CHANNEL_START_TIME_UPDATE: their speaker icon
-    /// turns green, as in Discord.
-    pub voice_live: HashMap<Id, HashSet<Id>>,
+    /// When each voice channel's current session started (Unix seconds,
+    /// Discord's `voice_start_time`), by server then channel, from
+    /// CHANNEL_INFO and VOICE_CHANNEL_START_TIME_UPDATE. A channel with
+    /// an entry has a call going on: its speaker icon turns green and
+    /// its header shows the session timer, as in Discord. That timer is
+    /// the session's, not the longest-connected person's: Discord's own
+    /// header can differ from every participant's elapsed time.
+    pub voice_start_time: HashMap<Id, HashMap<Id, i64>>,
     /// Servers whose statuses and start times were asked for (gateway op 43)
     /// on this connection; READY, RESUMED and the server's GUILD_CREATE or
     /// GUILD_DELETE clear it, as in Discord.
@@ -523,7 +527,8 @@ pub struct Store {
     /// see [`Self::voice_flags_in`].
     pub voice_flags: HashMap<(Id, Id), VoiceFlags>,
     /// When each person's join of a voice channel was observed live, by
-    /// (channel, user), for the elapsed time beside their name. Discord
+    /// (channel, user), for plugins decorating voice rows (Discord shows
+    /// no per-person timer, and neither does the core list). Discord
     /// sends no join time, so someone already there in the READY /
     /// READY_SUPPLEMENTAL snapshot has no entry and no timer is shown for
     /// them: counting from connect would be a made-up join time. An entry
@@ -649,6 +654,14 @@ fn connected_at(v: &Value) -> Option<i64> {
     let at = v["connected_at"].as_i64().or_else(|| v["connected_at"].as_str().and_then(|t| t.parse().ok()))?;
     // Authoritative, but not from the future beyond clock skew, and not
     // before Discord existed.
+    (at > 1_420_070_400 && at <= now_unix() + 300).then_some(at)
+}
+
+/// A voice channel session's start from CHANNEL_INFO or
+/// VOICE_CHANNEL_START_TIME_UPDATE: `voice_start_time` is Unix seconds
+/// (Discord gateway docs), `null` when no session is running.
+fn voice_start_time(v: &Value) -> Option<i64> {
+    let at = v["voice_start_time"].as_i64().or_else(|| v["voice_start_time"].as_str().and_then(|t| t.parse().ok()))?;
     (at > 1_420_070_400 && at <= now_unix() + 300).then_some(at)
 }
 
@@ -1380,7 +1393,7 @@ impl Store {
         self.my_member.remove(&id);
         self.join_requests.remove(&id);
         self.voice_status.remove(&id);
-        self.voice_live.remove(&id);
+        self.voice_start_time.remove(&id);
         self.stage_instances.retain(|_, s| s.guild != Some(id));
         self.lurking.remove(&id);
         // Its members and member lists: kept for good before, a server left.
@@ -2421,18 +2434,18 @@ impl Store {
     /// call start time in one server, replacing what was known there.
     pub fn channel_info(&mut self, d: &Value) {
         let Some(g) = Id::from_value(&d["guild_id"]) else { return };
-        let (mut status, mut live) = (HashMap::new(), HashSet::new());
+        let (mut status, mut starts) = (HashMap::new(), HashMap::new());
         for c in d["channels"].as_array().into_iter().flatten() {
             let Some(id) = Id::from_value(&c["id"]) else { continue };
             if let Some(text) = c["status"].as_str().filter(|s| !s.is_empty()) {
                 status.insert(id, (text.to_string(), plain_voice_status(text)));
             }
-            if !c["voice_start_time"].is_null() {
-                live.insert(id);
+            if let Some(at) = voice_start_time(c) {
+                starts.insert(id, at);
             }
         }
         self.voice_status.insert(g, status);
-        self.voice_live.insert(g, live);
+        self.voice_start_time.insert(g, starts);
     }
 
     /// VOICE_CHANNEL_STATUS_UPDATE: a voice channel's status set or cleared.
@@ -2445,15 +2458,15 @@ impl Store {
         };
     }
 
-    /// VOICE_CHANNEL_START_TIME_UPDATE: a call in a voice channel began or ended.
+    /// VOICE_CHANNEL_START_TIME_UPDATE: a call in a voice channel began
+    /// (its session start time) or ended (`null`).
     pub fn voice_start_time_update(&mut self, d: &Value) {
         let (Some(g), Some(id)) = (Id::from_value(&d["guild_id"]), Id::from_value(&d["id"])) else { return };
-        let live = self.voice_live.entry(g).or_default();
-        if d["voice_start_time"].is_null() {
-            live.remove(&id);
-        } else {
-            live.insert(id);
-        }
+        let starts = self.voice_start_time.entry(g).or_default();
+        match voice_start_time(d) {
+            Some(at) => starts.insert(id, at),
+            None => starts.remove(&id),
+        };
     }
 
     /// A voice channel's status as shown, if it has one.
@@ -2473,7 +2486,7 @@ impl Store {
 
     /// A voice channel has a call going on.
     pub fn voice_is_live(&self, c: &Channel) -> bool {
-        c.kind == channel_kind::GUILD_VOICE && c.guild_id.and_then(|g| self.voice_live.get(&g)).is_some_and(|l| l.contains(&c.id))
+        c.kind == channel_kind::GUILD_VOICE && c.guild_id.and_then(|g| self.voice_start_time.get(&g)).is_some_and(|starts| starts.contains_key(&c.id))
     }
 
     /// Mark a channel read locally. Returns the message to ack, if it changed.
@@ -3303,17 +3316,23 @@ impl Store {
         std::mem::take(&mut self.voice_since_dirty)
     }
 
-    /// How long ago `user`'s observed join of `channel` was, in seconds:
-    /// `None` when the join wasn't observed (they were already there, or
-    /// a restored time is still unconfirmed), so no timer is shown.
+    /// How long ago `user`'s join of `channel` was, in seconds, for
+    /// plugins decorating voice rows: `None` when the join wasn't
+    /// observed and Discord sent no `connected_at` (they were already
+    /// there, or a restored time is still unconfirmed).
     pub fn voice_elapsed_secs(&self, channel: Id, user: Id) -> Option<u64> {
         self.voice_since.get(&(channel, user)).map(VoiceSince::elapsed_secs)
     }
 
-    /// Channel elapsed like Discord's header timer: the longest-connected
-    /// participant's known elapsed, `None` when nobody's join is known.
-    pub fn voice_channel_elapsed_secs(&self, channel: Id) -> Option<u64> {
-        self.voice.get(&channel)?.iter().filter_map(|u| self.voice_elapsed_secs(channel, *u)).max()
+    /// Discord's header timer for a voice channel: how long its current
+    /// session has run, from the `voice_start_time` Discord sent, and
+    /// `None` when no session start is known. Never derived from a
+    /// participant: the longest-connected person's elapsed is a
+    /// different number from the session's, and showing it as the
+    /// channel timer is simply wrong.
+    pub fn voice_channel_elapsed_secs(&self, guild: Id, channel: Id) -> Option<u64> {
+        let at = *self.voice_start_time.get(&guild)?.get(&channel)?;
+        Some((now_unix() - at).max(0) as u64)
     }
 
     /// Mute / deafen / stream / camera flags of `user` in `channel` (all off
@@ -4740,7 +4759,9 @@ mod tests {
         store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11", "connected_at": now - 479 * 3600 - 52 * 60 - 35 }));
         let e = store.voice_elapsed_secs(Id(11), Id(7)).expect("snapshot timer");
         assert!((479 * 3600 + 52 * 60 + 35..479 * 3600 + 52 * 60 + 40).contains(&e), "got {e}");
-        assert_eq!(store.voice_channel_elapsed_secs(Id(11)), Some(e));
+        // The channel header timer is the session's, not this person's:
+        // without a voice_start_time from Discord there is none.
+        assert_eq!(store.voice_channel_elapsed_secs(Id(500), Id(11)), None);
         // Live flag update without connected_at keeps it; with a corrected
         // connected_at it wins over the observed/persisted value.
         store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
@@ -5002,9 +5023,45 @@ mod tests {
         assert_eq!(store.voice_status_of(&voice(&store, 12)), Some(":dance:"));
         store.voice_start_time_update(&json!({ "id": "11", "guild_id": "500", "voice_start_time": null }));
         assert!(!store.voice_is_live(&voice(&store, 11)));
+        assert_eq!(store.voice_channel_elapsed_secs(Id(500), Id(11)), None, "null start time: no header timer");
         // A new CHANNEL_INFO replaces that server's.
         store.channel_info(&json!({ "guild_id": "500", "channels": [] }));
         assert_eq!(store.voice_status_of(&voice(&store, 12)), None);
+        assert!(!store.voice_is_live(&voice(&store, 11)));
+    }
+
+    /// The header timer is Discord's session start, never the
+    /// longest-connected participant's elapsed (they differ in the
+    /// field: a 50-hour participant in a session Discord dates
+    /// otherwise), and no start time means no header timer.
+    #[test]
+    fn voice_header_timer_reads_discord_session_start() {
+        let now = now_unix();
+        let mut store = Store::default();
+        store.upsert_guild(&json!({ "id": "500", "name": "S", "channels": [
+            { "id": "11", "type": 2, "name": "Chillin" },
+        ] }));
+        // A participant connected for 50 hours, known via connected_at.
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11", "connected_at": now - 50 * 3600 }));
+        assert!(store.voice_elapsed_secs(Id(11), Id(7)).is_some_and(|e| e >= 50 * 3600));
+        assert_eq!(store.voice_channel_elapsed_secs(Id(500), Id(11)), None, "no session start known: no header timer, not the participant's");
+        // CHANNEL_INFO: the session started an hour ago.
+        store.channel_info(&json!({ "guild_id": "500", "channels": [
+            { "id": "11", "status": null, "voice_start_time": now - 3600 },
+        ] }));
+        let header = store.voice_channel_elapsed_secs(Id(500), Id(11)).expect("header timer");
+        assert!((3600..3605).contains(&header), "session elapsed, got {header}");
+        assert!(store.voice_is_live(&store.channels[&Id(11)].clone()), "green icon kept");
+        // A live update moves the session start; null ends it.
+        store.voice_start_time_update(&json!({ "id": "11", "guild_id": "500", "voice_start_time": now - 60 }));
+        let header = store.voice_channel_elapsed_secs(Id(500), Id(11)).expect("header timer");
+        assert!((60..65).contains(&header), "updated session elapsed, got {header}");
+        store.voice_start_time_update(&json!({ "id": "11", "guild_id": "500", "voice_start_time": null }));
+        assert_eq!(store.voice_channel_elapsed_secs(Id(500), Id(11)), None);
+        assert!(!store.voice_is_live(&store.channels[&Id(11)].clone()));
+        // Another server's start time never leaks into this one.
+        store.voice_start_time_update(&json!({ "id": "11", "guild_id": "999", "voice_start_time": now - 60 }));
+        assert_eq!(store.voice_channel_elapsed_secs(Id(500), Id(11)), None);
     }
 
     /// A muted server shows no unread dot, yet its unread channels can be marked read.

@@ -19,6 +19,7 @@ mod image_zoom;
 pub mod message_filter;
 pub mod message_logger;
 pub mod message_select;
+pub mod meeting_transcript;
 pub mod mic_soundboard;
 pub mod volume_booster;
 pub mod voice_effects;
@@ -213,6 +214,7 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(BetterSessions),
         Box::new(auto_claim_gifts::AutoClaimGifts),
         Box::new(quest_helper::QuestHelper),
+        Box::new(meeting_transcript::MeetingTranscript),
     ]
 }
 

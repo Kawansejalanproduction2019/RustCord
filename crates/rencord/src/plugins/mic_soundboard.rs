@@ -4,7 +4,11 @@
 //! outgoing voice instead, so the others in the call hear it as your voice.
 //! Where Discord's soundboard works, sounds still go through Discord.
 //! It can also play another application's live audio (on Windows and Linux) through
-//! your mic, with its own volume, mixed with the microphone and sounds.
+//! your mic, with its own volume, mixed with the microphone and sounds. And it
+//! can lay a scene ambience under your voice (rain, a cafe, lo-fi chords),
+//! generated on this PC with no audio files: its own volume, a smooth fade,
+//! and it ducks while you speak. Like a sound, the scene goes out as your
+//! voice, so it works whatever the others in the call are running.
 //!
 //! RustCord does the work in the client (the picker, decoding the sound,
 //! capturing the application, mixing it into the microphone after noise
@@ -31,7 +35,7 @@ impl Plugin for MicSoundboard {
         PluginMeta {
             id: ID,
             name: "MicSoundboard",
-            description: "Where Discord's soundboard can't be used (switched off in the server, no permission, another server's sound), sounds play through your microphone instead, so the others in the call hear them as your voice. Also plays another application's live audio through your mic, with its own volume.",
+            description: "Where Discord's soundboard can't be used (switched off in the server, no permission, another server's sound), sounds play through your microphone instead, so the others in the call hear them as your voice. Also plays another application's live audio through your mic, with its own volume, and lays a scene ambience (rain, cafe, lo-fi) under your voice.",
             authors: &["RustCord"],
             vencord_equivalent: None,
             default_enabled: false,
@@ -41,11 +45,81 @@ impl Plugin for MicSoundboard {
 
     fn settings(&self) -> Vec<SettingDef> {
         vec![
-            SettingDef::number("micVolume", "Mic volume", "How loud sounds sent through your mic are, in percent. The sound's own volume and your Soundboard Volume apply too.", 100.0, 0.0, 200.0),
-            SettingDef::bool("alwaysMic", "Always send through the mic", "Send every sound through your mic, even where Discord's soundboard would play it.", false),
-            SettingDef::text("appSource", "Application audio", "Play another application's live audio through your mic, by the name it plays under here (for example Spotify). Not available on macOS. Leave empty to turn it off.", "Spotify", false),
-            SettingDef::number("appVolume", "Application volume", "How loud the application's audio sent through your mic is, in percent.", 100.0, 0.0, 200.0),
+            SettingDef::number(
+                "micVolume",
+                "Mic volume",
+                "How loud sounds sent through your mic are, in percent. The sound's own volume and your Soundboard Volume apply too.",
+                100.0,
+                0.0,
+                200.0,
+            ),
+            SettingDef::bool(
+                "alwaysMic",
+                "Always send through the mic",
+                "Send every sound through your mic, even where Discord's soundboard would play it.",
+                false,
+            ),
+            SettingDef::text(
+                "appSource",
+                "Application audio",
+                "Play another application's live audio through your mic, by the name it plays under here (for example Spotify). Not available on macOS. Leave empty to turn it off.",
+                "Spotify",
+                false,
+            ),
+            SettingDef::number(
+                "appVolume",
+                "Application volume",
+                "How loud the application's audio sent through your mic is, in percent.",
+                100.0,
+                0.0,
+                200.0,
+            ),
+            SettingDef::select(
+                "scene",
+                "Scene ambience",
+                "A background scene mixed into your voice, made on this PC: no audio files. It fades in and out, and goes out as your voice, so the others hear it whatever they run. Nothing is sent while you are muted.",
+                "off",
+                &[("off", "Off"), ("rain", "Rain"), ("cafe", "Cafe"), ("lofi", "Lo-fi chords")],
+            ),
+            SettingDef::number("sceneVolume", "Scene volume", "How loud the scene ambience is, in percent.", 30.0, 0.0, 100.0),
+            SettingDef::bool(
+                "sceneDuck",
+                "Duck the scene while you speak",
+                "The scene drops under your voice while you talk, then comes back up.",
+                true,
+            ),
         ]
+    }
+}
+
+/// A scene ambience laid under your voice. The ids are the wire format
+/// shared with the voice crate (`SCENE_*` in `crates/voice/src/mic_sound.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scene {
+    #[default]
+    Off,
+    Rain,
+    Cafe,
+    Lofi,
+}
+
+impl Scene {
+    pub fn id(self) -> u8 {
+        match self {
+            Scene::Off => 0,
+            Scene::Rain => 1,
+            Scene::Cafe => 2,
+            Scene::Lofi => 3,
+        }
+    }
+
+    fn from_setting(value: &str) -> Self {
+        match value {
+            "rain" => Scene::Rain,
+            "cafe" => Scene::Cafe,
+            "lofi" => Scene::Lofi,
+            _ => Scene::Off,
+        }
     }
 }
 
@@ -59,11 +133,25 @@ pub struct Options {
     pub app: Option<String>,
     /// The application audio volume, 0 to 2 (200 %).
     pub app_volume: f32,
+    /// The scene ambience under your voice; off unless chosen.
+    pub scene: Scene,
+    /// The scene's own volume, 0 to 1.
+    pub scene_volume: f32,
+    /// Whether the scene ducks while you speak.
+    pub scene_duck: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { volume: 1.0, always_mic: false, app: None, app_volume: 1.0 }
+        Self {
+            volume: 1.0,
+            always_mic: false,
+            app: None,
+            app_volume: 1.0,
+            scene: Scene::Off,
+            scene_volume: 0.3,
+            scene_duck: true,
+        }
     }
 }
 
@@ -74,14 +162,26 @@ impl Options {
         let app = Some(s.text("appSource").trim().to_string()).filter(|app| !app.is_empty());
         let app_percent = s.number("appVolume");
         let app_volume = if app_percent.is_finite() { (app_percent / 100.0).clamp(0.0, 2.0) as f32 } else { 1.0 };
-        Self { volume, always_mic: s.bool("alwaysMic"), app, app_volume }
+        let scene_percent = s.number("sceneVolume");
+        let scene_volume = if scene_percent.is_finite() { (scene_percent / 100.0).clamp(0.0, 1.0) as f32 } else { 0.3 };
+        Self {
+            volume,
+            always_mic: s.bool("alwaysMic"),
+            app,
+            app_volume,
+            scene: Scene::from_setting(&s.text("scene")),
+            scene_volume,
+            scene_duck: s.bool("sceneDuck"),
+        }
     }
 
     /// How loud a sound goes through the mic: its own volume (0 to 1, as
     /// Discord stores it) times the Soundboard Volume (percent) times the mic
     /// volume.
     pub fn gain(&self, sound_volume: f32, soundboard_percent: f32) -> f32 {
-        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let unit = |v: f32| {
+            if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+        };
         unit(sound_volume) * unit(soundboard_percent / 100.0) * self.volume
     }
 }
@@ -190,6 +290,21 @@ pub fn app_route(f: &Facts, app: Option<&str>) -> AppRoute {
     }
 }
 
+/// Where a scene ambience goes in the call you're in: through the mic, so
+/// it follows the same rules as a sound sent through the mic. Nothing
+/// while deafened, muted, server muted or unable to speak; a scene never
+/// unmutes you.
+pub fn scene_route(f: &Facts, scene: Scene) -> AppRoute {
+    if scene == Scene::Off {
+        return AppRoute::Off;
+    }
+    match route(f, true) {
+        Route::Mic => AppRoute::Mic,
+        Route::Blocked(why) => AppRoute::Blocked(why),
+        Route::Discord => AppRoute::Off,
+    }
+}
+
 /// Whether Discord's answer (an HTTP status) to Send Soundboard Sound means
 /// it won't play the sound there, so the mic can: any refusal but a logged-out
 /// session (401) and its rate limit (429), which the mic mustn't get round.
@@ -203,7 +318,13 @@ mod tests {
 
     /// In a server call with every permission, your server's sound, no Nitro.
     fn base() -> Facts {
-        Facts { in_server: true, perms: Some(u64::MAX), own_sound: true, available: true, ..Facts::default() }
+        Facts {
+            in_server: true,
+            perms: Some(u64::MAX),
+            own_sound: true,
+            available: true,
+            ..Facts::default()
+        }
     }
 
     #[test]
@@ -212,9 +333,23 @@ mod tests {
         // Self-muted: Discord still plays it (its API only refuses deaf, mute and suppress).
         assert_eq!(route(&Facts { self_mute: true, ..base() }, false), Route::Discord);
         // Another server's sound with Nitro and USE_EXTERNAL_SOUNDS.
-        assert_eq!(route(&Facts { own_sound: false, nitro: true, ..base() }, false), Route::Discord);
+        assert_eq!(
+            route(
+                &Facts {
+                    own_sound: false,
+                    nitro: true,
+                    ..base()
+                },
+                false
+            ),
+            Route::Discord
+        );
         // A DM or group call: no permissions, Discord's and (with Nitro) servers' sounds.
-        let dm = Facts { in_server: false, perms: None, ..base() };
+        let dm = Facts {
+            in_server: false,
+            perms: None,
+            ..base()
+        };
         assert_eq!(route(&dm, false), Route::Discord);
         assert_eq!(route(&Facts { own_sound: false, nitro: true, ..dm }, false), Route::Discord);
         // Permissions not known yet: Discord decides (a refusal falls back to the mic).
@@ -224,13 +359,38 @@ mod tests {
     #[test]
     fn sounds_go_through_the_mic_where_discord_refuses_them() {
         // The server switched the soundboard off (no USE_SOUNDBOARD).
-        assert_eq!(route(&Facts { perms: Some(!USE_SOUNDBOARD), ..base() }, false), Route::Mic);
+        assert_eq!(
+            route(
+                &Facts {
+                    perms: Some(!USE_SOUNDBOARD),
+                    ..base()
+                },
+                false
+            ),
+            Route::Mic
+        );
         // Another server's sound without Nitro, or without USE_EXTERNAL_SOUNDS.
         assert_eq!(route(&Facts { own_sound: false, ..base() }, false), Route::Mic);
-        let no_external = Facts { own_sound: false, nitro: true, perms: Some(!USE_EXTERNAL_SOUNDS), ..base() };
+        let no_external = Facts {
+            own_sound: false,
+            nitro: true,
+            perms: Some(!USE_EXTERNAL_SOUNDS),
+            ..base()
+        };
         assert_eq!(route(&no_external, false), Route::Mic);
         // In a DM call, another server's sound without Nitro.
-        assert_eq!(route(&Facts { in_server: false, perms: None, own_sound: false, ..base() }, false), Route::Mic);
+        assert_eq!(
+            route(
+                &Facts {
+                    in_server: false,
+                    perms: None,
+                    own_sound: false,
+                    ..base()
+                },
+                false
+            ),
+            Route::Mic
+        );
         // A sound the server lost the boosts for.
         assert_eq!(route(&Facts { available: false, ..base() }, false), Route::Mic);
         // "Always send through the mic".
@@ -239,7 +399,10 @@ mod tests {
 
     #[test]
     fn nothing_goes_through_the_mic_while_you_cant_be_heard() {
-        let off = Facts { perms: Some(!USE_SOUNDBOARD), ..base() };
+        let off = Facts {
+            perms: Some(!USE_SOUNDBOARD),
+            ..base()
+        };
         assert_eq!(route(&Facts { self_mute: true, ..off }, false), Route::Blocked(Blocked::Muted));
         assert_eq!(route(&Facts { self_mute: true, ..base() }, true), Route::Blocked(Blocked::Muted), "always the mic: muted is muted");
         assert_eq!(route(&Facts { server_mute: true, ..off }, false), Route::Blocked(Blocked::ServerMuted));
@@ -255,11 +418,28 @@ mod tests {
         assert!(discord_allows(&base()));
         assert!(!discord_allows(&Facts { perms: Some(0), ..base() }));
         assert!(!discord_allows(&Facts { perms: Some(SPEAK), ..base() }));
-        assert!(discord_allows(&Facts { perms: Some(SPEAK | USE_SOUNDBOARD), ..base() }));
-        assert!(!discord_allows(&Facts { perms: Some(SPEAK | USE_SOUNDBOARD), own_sound: false, nitro: true, ..base() }));
-        assert!(discord_allows(&Facts { perms: Some(SPEAK | USE_SOUNDBOARD | USE_EXTERNAL_SOUNDS), own_sound: false, nitro: true, ..base() }));
+        assert!(discord_allows(&Facts {
+            perms: Some(SPEAK | USE_SOUNDBOARD),
+            ..base()
+        }));
+        assert!(!discord_allows(&Facts {
+            perms: Some(SPEAK | USE_SOUNDBOARD),
+            own_sound: false,
+            nitro: true,
+            ..base()
+        }));
+        assert!(discord_allows(&Facts {
+            perms: Some(SPEAK | USE_SOUNDBOARD | USE_EXTERNAL_SOUNDS),
+            own_sound: false,
+            nitro: true,
+            ..base()
+        }));
         // Voice state isn't part of it.
-        assert!(discord_allows(&Facts { server_mute: true, self_deaf: true, ..base() }));
+        assert!(discord_allows(&Facts {
+            server_mute: true,
+            self_deaf: true,
+            ..base()
+        }));
     }
 
     #[test]
@@ -293,10 +473,28 @@ mod tests {
         s.set("alwaysMic", crate::SettingValue::Bool(true));
         s.set("appSource", crate::SettingValue::Text("  Spotify  ".into()));
         s.set("appVolume", crate::SettingValue::Number(150.0));
-        assert_eq!(Options::new(&s), Options { volume: 2.0, always_mic: true, app: Some("Spotify".into()), app_volume: 1.5 });
+        assert_eq!(
+            Options::new(&s),
+            Options {
+                volume: 2.0,
+                always_mic: true,
+                app: Some("Spotify".into()),
+                app_volume: 1.5,
+                ..Options::default()
+            }
+        );
         s.set("appSource", crate::SettingValue::Text("   ".into()));
         s.set("appVolume", crate::SettingValue::Number(f64::NAN));
-        assert_eq!(Options::new(&s), Options { volume: 2.0, always_mic: true, app: None, app_volume: 1.0 });
+        assert_eq!(
+            Options::new(&s),
+            Options {
+                volume: 2.0,
+                always_mic: true,
+                app: None,
+                app_volume: 1.0,
+                ..Options::default()
+            }
+        );
         assert!(!MicSoundboard.meta().default_enabled, "off unless turned on");
     }
 
@@ -312,5 +510,45 @@ mod tests {
         assert_eq!(app_route(&Facts { server_mute: true, ..base() }, Some("Spotify")), AppRoute::Blocked(Blocked::ServerMuted));
         assert_eq!(app_route(&Facts { perms: Some(!SPEAK), ..base() }, Some("Spotify")), AppRoute::Blocked(Blocked::CantSpeak));
         assert_eq!(app_route(&Facts { suppress: true, ..base() }, Some("Spotify")), AppRoute::Blocked(Blocked::CantSpeak));
+    }
+
+    #[test]
+    fn the_scene_is_off_until_chosen_and_reads_its_own_volume() {
+        let defs = MicSoundboard.settings();
+        let s = PluginSettings::new(defs.clone(), Default::default());
+        let o = Options::new(&s);
+        assert_eq!(o.scene, Scene::Off, "no ambience unless chosen");
+        assert_eq!(o.scene_volume, 0.3);
+        assert!(o.scene_duck, "ducking on by default");
+        let mut s = PluginSettings::new(defs, Default::default());
+        for (value, scene, id) in [
+            ("rain", Scene::Rain, 1),
+            ("cafe", Scene::Cafe, 2),
+            ("lofi", Scene::Lofi, 3),
+            ("bogus", Scene::Off, 0),
+            ("off", Scene::Off, 0),
+        ] {
+            s.set("scene", crate::SettingValue::Text(value.into()));
+            assert_eq!(Options::new(&s).scene, scene, "{value}");
+            assert_eq!(scene.id(), id, "wire id for {value}");
+        }
+        s.set("sceneVolume", crate::SettingValue::Number(250.0));
+        assert_eq!(Options::new(&s).scene_volume, 1.0, "clamped");
+        s.set("sceneVolume", crate::SettingValue::Number(f64::NAN));
+        assert_eq!(Options::new(&s).scene_volume, 0.3, "not a number: the default");
+        s.set("sceneDuck", crate::SettingValue::Bool(false));
+        assert!(!Options::new(&s).scene_duck);
+    }
+
+    #[test]
+    fn a_scene_follows_the_mic_rules() {
+        assert_eq!(scene_route(&base(), Scene::Off), AppRoute::Off);
+        assert_eq!(scene_route(&base(), Scene::Rain), AppRoute::Mic);
+        // Even where Discord's soundboard works: the scene is your voice.
+        assert_eq!(scene_route(&Facts { perms: Some(u64::MAX), ..base() }, Scene::Lofi), AppRoute::Mic);
+        assert_eq!(scene_route(&Facts { self_mute: true, ..base() }, Scene::Rain), AppRoute::Blocked(Blocked::Muted));
+        assert_eq!(scene_route(&Facts { self_deaf: true, ..base() }, Scene::Cafe), AppRoute::Blocked(Blocked::Deafened));
+        assert_eq!(scene_route(&Facts { server_mute: true, ..base() }, Scene::Rain), AppRoute::Blocked(Blocked::ServerMuted));
+        assert_eq!(scene_route(&Facts { perms: Some(!SPEAK), ..base() }, Scene::Rain), AppRoute::Blocked(Blocked::CantSpeak));
     }
 }

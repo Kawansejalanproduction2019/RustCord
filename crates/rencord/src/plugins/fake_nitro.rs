@@ -46,7 +46,7 @@ impl Plugin for FakeNitro {
         PluginMeta {
             id: ID,
             name: "FakeNitro",
-            description: "Allows you to send fake emojis/stickers and stream in nitro quality. Other people see the fake ones as links; the plugin shows such links as the real thing.",
+            description: "Send fake emojis/stickers and stream in nitro quality. Other people see stickers as a link or GIF, not a real sticker; Lottie stickers can't be faked.",
             authors: &["RustCord"],
             vencord_equivalent: Some("FakeNitro"),
             default_enabled: false,

@@ -396,8 +396,9 @@ fn slider_snapped(value: f32, min: f32, max: f32, step: f32) -> f32 {
     if step <= 0.0 || !step.is_finite() {
         return value;
     }
-    // Snap from min so a symmetric range lands exactly on zero.
-    let snapped = min + ((value - min) / step).round() * step;
+    // Snap on the absolute step grid, so a symmetric range lands exactly
+    // on zero and fractional ranges keep their quarter values.
+    let snapped = (value / step).round_ties_even() * step;
     snapped.clamp(min, max)
 }
 

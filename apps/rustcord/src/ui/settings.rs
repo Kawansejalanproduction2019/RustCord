@@ -161,10 +161,10 @@ pub(super) fn setting_widget_enabled(
 /// declared range itself is fractional (a 1.25x zoom, a 0..1 amount).
 pub(super) fn number_setting_step(min: f64, max: f64) -> f64 {
     let span = (max - min).abs();
-    if min.fract() == 0.0 && max.fract() == 0.0 {
-        1.0
-    } else if span <= 2.0 {
+    if span <= 2.0 {
         0.01
+    } else if min.fract() == 0.0 && max.fract() == 0.0 {
+        1.0
     } else if span <= 20.0 {
         0.25
     } else {

@@ -12,7 +12,7 @@
 //!   out of the release's `.dmg` beside it and swapped in; the old one is
 //!   kept as `.RustCord-old.app` until the next start.
 //!
-//! A minute after it starts, and every six hours after that, RustCord asks
+//! A minute after it starts, and every fifteen minutes after that, RustCord asks
 //! GitHub for its latest release. In between, every five minutes, it reads
 //! rustcord.app's `latest.json` (the newest version numbers, a few bytes that
 //! each release puts there) and asks GitHub at once when that names a version
@@ -93,12 +93,13 @@ const UPDATE_KEY: [u8; 32] = [
 ];
 /// Fork: upstream's rustcord.app/latest.json is not read. It names upstream
 /// versions and can carry upstream team messages, neither of which applies to
-/// this fork. Update checks go to the fork's GitHub releases on the normal
-/// schedule instead; the only cost is losing the minutes-fast trigger.
+/// this fork. Without that minutes-fast trigger, the fork checks GitHub
+/// directly every fifteen minutes instead of every six hours, so a release
+/// still arrives on its own shortly after it is published.
 const NEWEST: Option<&str> = None;
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 /// Between two checks on GitHub, and between two looks at [`NEWEST`].
-const EVERY: Duration = Duration::from_secs(6 * 3600);
+const EVERY: Duration = Duration::from_secs(15 * 60);
 const EVERY_LOOK: Duration = Duration::from_secs(5 * 60);
 /// After a check that failed: twice as long each time, up to [`EVERY`].
 const RETRY: Duration = Duration::from_secs(10 * 60);

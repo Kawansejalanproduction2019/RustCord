@@ -1842,7 +1842,7 @@ pub async fn run(mut rx: UnboundedReceiver<Command>, em: Emitter) {
                 }
             }
             Command::FetchRequestPreviews(_) | Command::FetchApps(_) => {}
-            Command::FetchQuests | Command::EnrollQuest { .. } => {
+            Command::FetchQuests | Command::EnrollQuest { .. } | Command::ClaimQuest { .. } => {
                 em.emit(Event::Quests(Err("Quests come from Discord, so they need a real account (this is the demo).".into())));
             }
             Command::FetchShop => em.emit(Event::Shop(Err("The Shop comes from Discord, so it needs a real account (this is the demo).".into()))),

@@ -133,7 +133,10 @@ pub(crate) enum Status {
     UserJoined(u64),
     UserLeft(u64),
     Ping(u32),
-    Quality { jitter_ms: u32, loss: u8 },
+    Quality {
+        jitter_ms: u32,
+        loss: u8,
+    },
 }
 
 pub(crate) fn negotiation_timeout(
@@ -182,17 +185,20 @@ pub(crate) fn endpoint(raw: &str) -> Result<String, &'static str> {
         return Err("Invalid Discord voice endpoint");
     }
     if let Some((_, path)) = raw.split_once('/') {
-        let plain = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~' | b'/');
+        let plain =
+            |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~' | b'/');
         if path.is_empty()
             || path.len() > 128
             || !path.bytes().all(plain)
-            || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            || path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         {
             return Err("Invalid Discord voice endpoint");
         }
     }
-    let mut url = url::Url::parse(&format!("wss://{raw}"))
-        .map_err(|_| "Invalid Discord voice endpoint")?;
+    let mut url =
+        url::Url::parse(&format!("wss://{raw}")).map_err(|_| "Invalid Discord voice endpoint")?;
     let host = url.host_str().ok_or("Missing Discord voice host")?;
     if !host.ends_with(".discord.media") || url.username() != "" || url.password().is_some() {
         return Err("Voice endpoint is outside Discord media");
@@ -266,7 +272,12 @@ fn call_codecs() -> Value {
 /// RustCord: other people's cameras. The video SSRCs an announcement (opcode 12) gives
 /// its user: `None` when it says nothing about video, an empty list when the camera is off.
 fn camera_sources(data: &Value) -> Option<Vec<(u32, Option<u32>)>> {
-    let ssrc = |value: &Value| value.as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v != 0);
+    let ssrc = |value: &Value| {
+        value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v != 0)
+    };
     let streams = data.get("streams").and_then(Value::as_array);
     let primary = data.get("video_ssrc");
     if streams.is_none() && primary.is_none() {
@@ -283,7 +294,9 @@ fn camera_sources(data: &Value) -> Option<Vec<(u32, Option<u32>)>> {
                 sources.push((value, ssrc(&stream["rtx_ssrc"])));
             }
         }
-        if streams.is_none() && let Some(value) = primary.and_then(ssrc) {
+        if streams.is_none()
+            && let Some(value) = primary.and_then(ssrc)
+        {
             sources.push((value, ssrc(&data["rtx_ssrc"])));
         }
     }
@@ -311,7 +324,9 @@ fn decode_cameras(
 ) {
     while let Some(received) = first.take().or_else(|| receivers.pop_timed()) {
         let user = received.user;
-        let Some(decoder) = decoders.get_mut(&user) else { continue };
+        let Some(decoder) = decoders.get_mut(&user) else {
+            continue;
+        };
         if decoder.feeds.is_hidden(user) {
             // Nothing is decoded, so no keyframe is asked for either (a lost
             // packet would otherwise ask once a second for the whole call).
@@ -324,8 +339,18 @@ fn decode_cameras(
         if !same_source {
             receivers.require_keyframe(user);
         }
-        let allow_prediction = same_source && decoder.queue.counters.pictures.load(std::sync::atomic::Ordering::Relaxed) != 0;
-        let Some(frame) = crate::stream::decrypt_video(receivers, dave, &received, allow_prediction) else { continue };
+        let allow_prediction = same_source
+            && decoder
+                .queue
+                .counters
+                .pictures
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0;
+        let Some(frame) =
+            crate::stream::decrypt_video(receivers, dave, &received, allow_prediction)
+        else {
+            continue;
+        };
         let keyframe = frame.keyframe;
         if matches!(crate::video_receive::offer(&decoder.queue, frame), Ok(true)) {
             if keyframe {
@@ -349,13 +374,26 @@ fn receive_camera(
     if !dave.ready || rtp.payload_type == crate::crypto::PROBE_PAYLOAD_TYPE {
         return;
     }
-    let Some(rtp) = crate::stream::stream_video_packet(receivers, rtp) else { return };
+    let Some(rtp) = crate::stream::stream_video_packet(receivers, rtp) else {
+        return;
+    };
     if !receivers.has_source(rtp.ssrc) {
         return;
     }
-    reports.receive(rtp.ssrc, rtp.sequence, rtp.timestamp, std::time::Instant::now());
+    reports.receive(
+        rtp.ssrc,
+        rtp.sequence,
+        rtp.timestamp,
+        std::time::Instant::now(),
+    );
     receivers.orient(rtp.ssrc, rtp.sequence, rtp.rotation);
-    let first = receivers.push_timed(rtp.ssrc, rtp.sequence, rtp.timestamp, rtp.marker, &rtp.payload);
+    let first = receivers.push_timed(
+        rtp.ssrc,
+        rtp.sequence,
+        rtp.timestamp,
+        rtp.marker,
+        &rtp.payload,
+    );
     decode_cameras(receivers, dave, decoders, first);
 }
 
@@ -379,12 +417,18 @@ fn camera_feedback(
 ) {
     let now = Instant::now();
     rate.observe(feedback.loss, feedback.bitrate);
-    let missing = if rtx_ssrc != 0 { history.request(&feedback.nacks, now) } else { !feedback.nacks.is_empty() };
+    let missing = if rtx_ssrc != 0 {
+        history.request(&feedback.nacks, now)
+    } else {
+        !feedback.nacks.is_empty()
+    };
     if feedback.keyframe || missing {
         video.stats.keyframe_request();
     }
     if (feedback.keyframe || missing) && now >= *next_keyframe {
-        video.keyframe.store(true, std::sync::atomic::Ordering::Release);
+        video
+            .keyframe
+            .store(true, std::sync::atomic::Ordering::Release);
         *next_keyframe = now + Duration::from_millis(500);
     }
 }
@@ -446,7 +490,10 @@ pub(crate) async fn open_socket(
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::http::HeaderValue;
     let mut request = url.into_client_request()?;
-    if let Some(ua) = USER_AGENT.get().and_then(|ua| HeaderValue::from_str(ua).ok()) {
+    if let Some(ua) = USER_AGENT
+        .get()
+        .and_then(|ua| HeaderValue::from_str(ua).ok())
+    {
         let headers = request.headers_mut();
         headers.insert("user-agent", ua);
         headers.insert("origin", HeaderValue::from_static("https://discord.com"));
@@ -550,7 +597,9 @@ pub(crate) fn udp_keepalive(
     *sequence = sequence.wrapping_add(1);
     let mut packet = [0x13, 0x37, 0xca, 0xfe, 0, 0, 0, 0];
     packet[4..].copy_from_slice(&sequence.to_le_bytes());
-    failures.send(socket, &packet, "Voice UDP keepalive failed").map(drop)
+    failures
+        .send(socket, &packet, "Voice UDP keepalive failed")
+        .map(drop)
 }
 pub(crate) fn number(data: &Value, key: &str) -> Result<u64, &'static str> {
     data[key].as_u64().ok_or("Malformed voice signaling field")
@@ -607,7 +656,9 @@ impl PathCheck {
         self.next_probe = now;
     }
     fn tick(&mut self, now: Instant, socket: &UdpSocket, ssrc: u32) -> Result<(), &'static str> {
-        let Some(until) = self.until else { return Ok(()) };
+        let Some(until) = self.until else {
+            return Ok(());
+        };
         if now >= until {
             return Err(PATH_LOST);
         }
@@ -617,7 +668,12 @@ impl PathCheck {
         }
         Ok(())
     }
-    fn arrived(&mut self, packet: &[u8], ssrc: u32, crypto: &Encryption) -> Result<(), &'static str> {
+    fn arrived(
+        &mut self,
+        packet: &[u8],
+        ssrc: u32,
+        crypto: &Encryption,
+    ) -> Result<(), &'static str> {
         if self.until.is_none() {
             return Ok(());
         }
@@ -660,7 +716,10 @@ impl UdpPing {
     /// The round trip in milliseconds, when `packet` answers the latest keepalive.
     fn arrived(&mut self, now: Instant, packet: &[u8]) -> Option<u32> {
         let (sequence, sent) = self.sent?;
-        if packet.len() != 8 || packet[..4] != [0x13, 0x37, 0xf0, 0x0d] || packet[4..] != sequence.to_le_bytes() {
+        if packet.len() != 8
+            || packet[..4] != [0x13, 0x37, 0xf0, 0x0d]
+            || packet[4..] != sequence.to_le_bytes()
+        {
             return None;
         }
         let rtt = now.saturating_duration_since(sent).as_millis();
@@ -672,7 +731,8 @@ impl UdpPing {
         Some(u32::try_from(rtt).unwrap_or(u32::MAX))
     }
     fn fresh(&self, now: Instant) -> bool {
-        self.answered.is_some_and(|at| now.saturating_duration_since(at) < UDP_PING_FRESH)
+        self.answered
+            .is_some_and(|at| now.saturating_duration_since(at) < UDP_PING_FRESH)
     }
 }
 /// How long an answered keepalive is shown before the heartbeat's round trip is (three keepalives).
@@ -762,11 +822,17 @@ const STALL: Duration = Duration::from_millis(300);
 
 /// Joining again negotiates DAVE from the start, so the call never mixes both kinds of
 /// media. (The app rejoins by itself on a reason it doesn't know as permanent.)
-const STAGE_UPGRADE: &str = "Discord turned on end-to-end encryption for this Stage; rejoin the call";
+const STAGE_UPGRADE: &str =
+    "Discord turned on end-to-end encryption for this Stage; rejoin the call";
 
 /// Someone's audio source. A Stage's audience can outnumber the decoders, so there one
 /// that isn't talking makes room.
-fn announce(mixer: &mut crate::mixer::Mixer, user: u64, ssrc: u32, stage: bool) -> Result<(), &'static str> {
+fn announce(
+    mixer: &mut crate::mixer::Mixer,
+    user: u64,
+    ssrc: u32,
+    stage: bool,
+) -> Result<(), &'static str> {
     if stage {
         mixer.make_room(user);
     }
@@ -838,7 +904,8 @@ pub(crate) async fn run(
     let mut receivers = crate::video_receive::Receivers::default();
     let mut decoders = CameraDecoders::new();
     let mut receive_reports = crate::video_feedback::ReceiveReports::new(std::time::Instant::now());
-    let mut transport_feedback = crate::transport_feedback::TransportFeedback::new(std::time::Instant::now());
+    let mut transport_feedback =
+        crate::transport_feedback::TransportFeedback::new(std::time::Instant::now());
     let mut next_sink_wants = Instant::now();
     // Video SSRCs of cameras hidden here (sorted), wanted at quality 0.
     let mut unwanted: Vec<u32> = Vec::new();
@@ -868,6 +935,9 @@ pub(crate) async fn run(
     let mut sent_video = crate::sent_clock::SentClock::new(90_000);
     let mut next_clock_report = Instant::now();
     let mut mixer = crate::mixer::Mixer::default();
+    // Receive mixer choices, re-read only when they change.
+    let mut receive = crate::receive_mix::current();
+    let mut receive_revision = crate::receive_mix::revision();
     // Discord Attenuation (Windows): other applications lowered while people
     // talk, restored exactly when the call ends (Drop) or the toggle goes off.
     #[cfg(target_os = "windows")]
@@ -886,7 +956,8 @@ pub(crate) async fn run(
     .await?;
     // Only voice-scoped credentials go to this validated endpoint; no account Authorization header.
     json_send(&mut ws, identify(&credentials)).await?;
-    let mut dave = Dave::with_identity(credentials.user, None, credentials.channel, identity)?.for_stage(credentials.stage);
+    let mut dave = Dave::with_identity(credentials.user, None, credentials.channel, identity)?
+        .for_stage(credentials.stage);
     let mut encryption: Option<Encryption> = None;
     // The roster message normally follows the session key within milliseconds; only after
     // this grace does a sole member conclude nobody else is in the call.
@@ -897,7 +968,11 @@ pub(crate) async fn run(
     let mut udp_failures = UdpFailures::default();
     let mut udp_ping = UdpPing::default();
     let mut next_quality = Instant::now();
-    let mut path = PathCheck { external: None, until: None, next_probe: Instant::now() };
+    let mut path = PathCheck {
+        external: None,
+        until: None,
+        next_probe: Instant::now(),
+    };
     let mut discovering = false;
     let mut discovery_deadline = Instant::now();
     let mut next_discovery_probe = Instant::now();
@@ -1320,6 +1395,24 @@ pub(crate) async fn run(
                     0
                 };
                 let active = enabled && !control.muted && !control.deafened && latest.is_some();
+                // Recording tap (MeetingTranscript): this tick's position on
+                // the session clock, a multiple of 960. `None` (not
+                // recording) costs two atomic loads and nothing else.
+                let record_at = crate::record::live_clock();
+                let record_source = crate::record::live_source();
+                // Your own frame as sent: after effects/AGC and the send
+                // gate (the capture queue holds gated frames), before encode.
+                let own_frame = if active { latest } else { None };
+                if let (Some(at), Some(frame)) = (record_at, own_frame) {
+                    match record_source {
+                        Some(crate::record::RecordSource::Own) => crate::record::tap_own(at, &frame),
+                        // Your voice is a participant's file too.
+                        Some(crate::record::RecordSource::PerParticipant) => {
+                            crate::record::tap_participant(credentials.user, at, &frame)
+                        }
+                        _ => {}
+                    }
+                }
                 if active && !speaking_now {
                     json_send(&mut ws, speaking(true, ssrc)).await?;
                     speaking_now = true;
@@ -1377,9 +1470,29 @@ pub(crate) async fn run(
                     if stalled {
                         mixer.clear();
                     }
-                    let (frame, remote_audio) = mixer.pop_with_volumes(&control.user_volumes);
+                    if crate::receive_mix::revision() != receive_revision {
+                        receive_revision = crate::receive_mix::revision();
+                        receive = crate::receive_mix::current();
+                    }
+                    // Per-participant recording taps each decoded frame
+                    // before mix/gain (see `Mixer::pop_stereo_tap`).
+                    let (stereo, remote_audio) = match (record_at, record_source) {
+                        (Some(at), Some(crate::record::RecordSource::PerParticipant)) => mixer
+                            .pop_stereo_tap(
+                                &control.user_volumes,
+                                &receive,
+                                Some(&mut |user, frame| crate::record::tap_participant(user, at, frame)),
+                            ),
+                        _ => mixer.pop_stereo(&control.user_volumes, &receive),
+                    };
                     // Watched Go Live audio joins the participants' voices, lower while
-                    // one of them is heard talking ("Stream Attenuation").
+                    // one of them is heard talking ("Stream Attenuation"). The stream
+                    // mix takes the voices mono, as it always has; the pan lives in
+                    // the stereo residual (left/right minus that mono), added back
+                    // after, scaled by the same voices gain the stream mix applied.
+                    // The residual is antisymmetric, so the mono the echo canceller
+                    // is told about is exactly what played, pan or not.
+                    let mono = stereo.map(|frame| frame.map(|pair| (pair[0] + pair[1]) / 2.0));
                     let talking = mixer.heard_speaking(&control.user_volumes);
                     #[cfg(target_os = "windows")]
                     {
@@ -1390,9 +1503,37 @@ pub(crate) async fn run(
                         }
                         ducker.tick(talking, local_activity > 0);
                     }
-                    if let Some(frame) = streams.mix(frame, true, stalled, talking) {
+                    let mixed = streams.mix(mono, true, stalled, talking);
+                    if let Some(mut frame) = mixed {
+                        if let (Some(stereo), Some(mono)) = (stereo, mono) {
+                            let voices = crate::settings::voices();
+                            let boost = crate::volume_limit() > 200;
+                            for ((pair, shaped), centre) in frame.iter_mut().zip(stereo).zip(mono) {
+                                for side in 0..2 {
+                                    let sum = pair[side] + (shaped[side] - centre) * voices;
+                                    pair[side] = if boost { sum } else { sum.clamp(-1.0, 1.0) };
+                                }
+                            }
+                        }
+                        // Room recording: the mix as played, with your own
+                        // voice mixed in (you don't hear yourself, but the
+                        // meeting did).
+                        if let (Some(at), Some(crate::record::RecordSource::Room)) = (record_at, record_source) {
+                            let mut room: Frame = frame.map(|pair| (pair[0] + pair[1]) / 2.0);
+                            if let Some(own) = own_frame {
+                                for (sample, own) in room.iter_mut().zip(own) {
+                                    *sample = (*sample + own).clamp(-1.0, 1.0);
+                                }
+                            }
+                            crate::record::tap_room(at, &room);
+                        }
                         // A full playback queue drops this frame rather than stalling the clock.
                         let _ = playback.try_send(frame);
+                    } else if let (Some(at), Some(crate::record::RecordSource::Room), Some(own)) =
+                        (record_at, record_source, own_frame)
+                    {
+                        // Nobody else produced audio: the room is your voice.
+                        crate::record::tap_room(at, &own);
                     }
                     if !heard && remote_audio {
                         heard = true;
@@ -1413,6 +1554,10 @@ pub(crate) async fn run(
                         emit(Status::Speaking { user, speaking });
                     }
                     std::mem::swap(&mut last_speakers, &mut current_speakers);
+                }
+                // The session clock advances every tick, silent ones too.
+                if let Some(at) = record_at {
+                    crate::record::tap_advance(at);
                 }
             }
             result = async {
@@ -1831,7 +1976,10 @@ mod tests {
         assert_eq!(sink_wants(&[]), r#"{"op":15,"d":{"any":100}}"#);
         let wants: Value = serde_json::from_str(&sink_wants(&[999, 1000])).unwrap();
         assert_eq!(wants, json!({"op":15,"d":{"999":0,"1000":0,"any":100}}));
-        assert_eq!(sink_wants(&[999, 1000]), r#"{"op":15,"d":{"999":0,"1000":0,"any":100}}"#);
+        assert_eq!(
+            sink_wants(&[999, 1000]),
+            r#"{"op":15,"d":{"999":0,"1000":0,"any":100}}"#
+        );
     }
     fn credentials(server: u64) -> Credentials {
         Credentials {

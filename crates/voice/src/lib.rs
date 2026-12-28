@@ -40,29 +40,36 @@ mod activity;
 mod attenuation;
 #[path = "screen/audio_status.rs"]
 mod audio_status;
-pub use audio_status::{State as StreamAudioState, Status as StreamAudioStatus, snapshot as stream_audio_status};
+pub use audio_status::{
+    State as StreamAudioState, Status as StreamAudioStatus, snapshot as stream_audio_status,
+};
 mod agc;
 mod audio;
 // (macOS shares no device's sound.)
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
 mod call_microphone;
-mod ogg_opus;
-mod ogg_writer;
 mod capture;
 mod crypto;
 mod echo;
+mod effects;
 mod health;
 mod jitter;
+mod limiter;
 mod mic;
 mod mic_app;
 mod mic_sound;
 mod mixer;
-mod limiter;
-mod effects;
+mod ogg_opus;
+mod ogg_writer;
 pub use effects::{VoiceEffects, set_voice_effects};
 pub use limiter::{set_volume_limit, volume_limit};
 pub use settings::studio_open_mic;
 mod presentation;
+mod receive_mix;
+pub mod record;
+pub use receive_mix::{
+    DUCK_GAIN as RECEIVE_DUCK_GAIN, ReceiveMix, UserReceiveMix, receive_mix, set_receive_mix,
+};
 mod regions;
 mod screen;
 mod sent_clock;
@@ -104,13 +111,16 @@ use zeroize::Zeroizing;
 pub use audio::call_input_level_db;
 pub use mic_app::AppAudio;
 pub use ogg_opus::{OPUS_RATE, OggOpus};
-pub use regions::{RegionLatency, RegionServers, rank_regions};
-pub use voice_message::{Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource, Status as VoiceMessageStatus};
 pub(crate) use presentation::{PlaybackFrame, Presentation};
+pub use regions::{RegionLatency, RegionServers, rank_regions};
 pub use settings::{
     AudioDevice, AudioDevices, AudioSettings, MicTest, audio_devices, audio_settings,
     set_audio_settings, set_fullscreen_fix, set_macos_cameras, set_push_to_mute, set_push_to_talk,
     set_takes_nv12, set_video_hardware_acceleration, video_hardware_acceleration,
+};
+pub use voice_message::{
+    Recorder as VoiceMessageRecorder, Recording as VoiceMessage, Source as VoiceMessageSource,
+    Status as VoiceMessageStatus,
 };
 
 /// The browser user agent voice sockets open with (the app's, set once at
@@ -290,7 +300,9 @@ impl Shared {
     /// Queue live application audio (mono 48 kHz) for the outgoing voice; dropped while the
     /// call isn't capturing.
     fn push_mic_samples(&self, samples: &[f32]) -> usize {
-        self.lock_audio().as_ref().map_or(0, |audio| audio.push_mic_samples(samples))
+        self.lock_audio()
+            .as_ref()
+            .map_or(0, |audio| audio.push_mic_samples(samples))
     }
     /// Stop the media loop and close the devices. Idempotent.
     fn stop(&self) {
@@ -327,7 +339,13 @@ impl VoiceHandle {
     ) -> VoiceHandle {
         self.disconnect();
         let url = transport::endpoint(&cfg.endpoint);
-        Self::start(cfg, url, &rt, Arc::new(on_event), self.shared.streams.clone())
+        Self::start(
+            cfg,
+            url,
+            &rt,
+            Arc::new(on_event),
+            self.shared.streams.clone(),
+        )
     }
 
     /// Stop sending (the media loop sends trailing silence and `speaking: 0`).
@@ -356,6 +374,19 @@ impl VoiceHandle {
     /// goes out after the send gate like a mic sound, and nothing is sent while you are muted
     /// or deafened. Linux only; elsewhere, or when the sound server can't be reached, returns
     /// a short user-facing error. Dropping the returned handle stops the capture.
+    /// Set the scene ambience under your voice (RustCord's MicSoundboard
+    /// plugin): `scene` 0 = off, 1 = rain, 2 = cafe, 3 = lo-fi chords (the
+    /// plugin mirrors these ids), `volume_percent` 0..=100, `duck` drops it
+    /// while you speak. Generated on this PC, mixed in where mic sounds are,
+    /// so it goes out as your voice and nothing is sent while muted. False
+    /// when the call has no audio or changes are already waiting.
+    pub fn set_scene_ambience(&self, scene: u8, volume_percent: u8, duck: bool) -> bool {
+        self.shared
+            .lock_audio()
+            .as_ref()
+            .is_some_and(|audio| audio.set_scene_ambience(scene, volume_percent, duck))
+    }
+
     pub fn start_app_audio(&self, app: &str, volume: f32) -> Result<AppAudio, String> {
         mic_app::start(self.shared.clone(), app, volume)
     }
@@ -376,11 +407,23 @@ impl VoiceHandle {
             .update(|controls| set_volume(&mut controls.user_volumes, user_id, percent));
     }
 
+    /// Receive-side mixer choices (per-person loudness, EQ, pan, denoise
+    /// and Smart Mix): applied to what you hear only, on the next frame,
+    /// whoever the other side's client is. Process-wide like the audio
+    /// settings, since there is one call at a time; see [`ReceiveMix`].
+    /// A person's User Volume stays the base gain underneath it.
+    pub fn set_receive_mix(&self, mix: ReceiveMix) {
+        set_receive_mix(mix);
+    }
+
     /// Outgoing voice bitrate in bit/s: the voice channel's `bitrate`, which Discord clients
     /// encode at (capped by the server's boost level). Clamped to 8 000..=384 000.
     pub fn set_bitrate(&self, bitrate: u32) {
         let bitrate = i32::try_from(bitrate).unwrap_or(i32::MAX);
-        let bitrate = bitrate.clamp(*transport::OPUS_BITRATES.start(), *transport::OPUS_BITRATES.end());
+        let bitrate = bitrate.clamp(
+            *transport::OPUS_BITRATES.start(),
+            *transport::OPUS_BITRATES.end(),
+        );
         self.shared.update(|controls| controls.bitrate = bitrate);
     }
 
@@ -521,7 +564,9 @@ fn forward(
                 events.emit(VoiceEvent::Progress("waiting for a peer"));
             }
             if !connected.replace(true) {
-                events.emit(VoiceEvent::Connected { encrypted: status != (Status::Ready { encrypted: false }) });
+                events.emit(VoiceEvent::Connected {
+                    encrypted: status != (Status::Ready { encrypted: false }),
+                });
             }
         }
         Status::Connecting | Status::Discovering | Status::Securing => {
@@ -594,7 +639,10 @@ pub fn cameras() -> Vec<CameraDevice> {
                 Vec::new()
             })
             .into_iter()
-            .map(|device| CameraDevice { id: screen::SourceId::Camera(device.id).encode(), name: device.name })
+            .map(|device| CameraDevice {
+                id: screen::SourceId::Camera(device.id).encode(),
+                name: device.name,
+            })
             .collect()
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -616,41 +664,75 @@ impl CameraFeeds {
     /// (op 15 at quality 0, as Discord web does). Shown again, a fresh
     /// keyframe is asked for.
     pub fn set_hidden(&self, users: impl IntoIterator<Item = u64>) {
-        *self.hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = users.into_iter().collect();
+        *self
+            .hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = users.into_iter().collect();
     }
     pub(crate) fn is_hidden(&self, user: u64) -> bool {
-        self.hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&user)
+        self.hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&user)
     }
     pub(crate) fn hidden_users(&self) -> Vec<u64> {
-        self.hidden.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().copied().collect()
+        self.hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .copied()
+            .collect()
     }
     /// Called (from any thread) whenever a new picture is ready. Set it right after
     /// connecting: cameras that appeared earlier don't use it.
     pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
-        *self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(wake));
+        *self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(wake));
     }
     /// The newest picture of `user`'s camera (cheap: a shared picture); `None` while
     /// their camera is off or nothing has been decoded yet.
     pub fn latest(&self, user: u64) -> Option<VideoFrame> {
-        let sink = self.sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&user).cloned()?;
+        let sink = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&user)
+            .cloned()?;
         sink.latest()
     }
     /// Who has a camera on right now.
     pub fn users(&self) -> Vec<u64> {
-        self.sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().copied().collect()
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
     }
     pub(crate) fn add(&self, user: u64) -> video_receive::VideoSink {
-        let wake = self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let sink = video_receive::Output::new(move || {
             if let Some(wake) = &wake {
                 wake();
             }
         });
-        self.sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(user, sink.clone());
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(user, sink.clone());
         sink
     }
     pub(crate) fn remove(&self, user: u64) {
-        self.sinks.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&user);
+        self.sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&user);
     }
 }
 
@@ -685,15 +767,32 @@ impl Camera {
                 return Err("Cameras on macOS are experimental and turned off".into());
             }
             let source = screen::SourceId::parse(device).ok_or("Unknown camera")?;
-            let screen::SourceId::Camera(id) = source else { return Err("Unknown camera".into()) };
+            let screen::SourceId::Camera(id) = source else {
+                return Err("Unknown camera".into());
+            };
             let size = screen::camera::size(id, (1280, 720))?;
-            let quality = StreamQuality { max_height: 720, fps: 30 };
+            let quality = StreamQuality {
+                max_height: 720,
+                fps: 30,
+            };
             let mut settings = screen::Settings::new(source, size, quality, false)?;
             settings.cursor = false;
             let preview = video_receive::Output::new(wake);
             let preview_wanted = Arc::new(AtomicBool::new(true));
-            let (worker, video) = screen::Worker::start(settings, None, preview.clone(), preview_wanted.clone(), Arc::default())?;
-            Ok(Camera { _worker: worker, preview, preview_wanted, failure: video.failure.clone(), video: Mutex::new(Some(video)) })
+            let (worker, video) = screen::Worker::start(
+                settings,
+                None,
+                preview.clone(),
+                preview_wanted.clone(),
+                Arc::default(),
+            )?;
+            Ok(Camera {
+                _worker: worker,
+                preview,
+                preview_wanted,
+                failure: video.failure.clone(),
+                video: Mutex::new(Some(video)),
+            })
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
@@ -726,14 +825,24 @@ impl VoiceHandle {
     pub fn set_camera(&self, camera: Option<&Camera>) -> bool {
         let video = match camera {
             Some(camera) => {
-                let taken = camera.video.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                let taken = camera
+                    .video
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
                 let Some(video) = taken else { return false };
                 Some(video)
             }
             None => None,
         };
         self.shared.running()
-            && self.shared.camera.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(video).is_ok()
+            && self
+                .shared
+                .camera
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .send(video)
+                .is_ok()
     }
 }
 
@@ -1174,15 +1283,28 @@ struct WatchInner {
 impl WatchHandle {
     /// A stream nobody sends, to try the application offline: `fps` pictures a second
     /// of stripes that wander sideways.
-    pub fn pretend(width: usize, height: usize, fps: u32, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    pub fn pretend(
+        width: usize,
+        height: usize,
+        fps: u32,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (stopper, _) = Stopper::new();
         let output = video_receive::Output::new(wake);
-        let inner = Arc::new(WatchInner { stopper, output: output.clone(), volume: Arc::new(AtomicU16::new(100)) });
+        let inner = Arc::new(WatchInner {
+            stopper,
+            output: output.clone(),
+            volume: Arc::new(AtomicU16::new(100)),
+        });
         let watched = Arc::downgrade(&inner);
         // Two pictures side by side: each frame starts a little further to the right.
         let stride = width * 2;
-        let y: Vec<u8> = (0..height).flat_map(|_| (0..stride).map(|x| (x % 200) as u8 + 20)).collect();
-        let uv: Vec<u8> = (0..height.div_ceil(2)).flat_map(|_| (0..width).flat_map(|x| [(x / 20 % 2 * 80) as u8 + 90, 90])).collect();
+        let y: Vec<u8> = (0..height)
+            .flat_map(|_| (0..stride).map(|x| (x % 200) as u8 + 20))
+            .collect();
+        let uv: Vec<u8> = (0..height.div_ceil(2))
+            .flat_map(|_| (0..width).flat_map(|x| [(x / 20 % 2 * 80) as u8 + 90, 90]))
+            .collect();
         std::thread::spawn(move || {
             let mut presenter = video_receive::Presenter::new(output);
             let mut next = std::time::Instant::now();
@@ -1190,8 +1312,17 @@ impl WatchHandle {
                 if watched.upgrade().is_none_or(|w| w.stopper.stopping()) {
                     return;
                 }
-                let chroma = video_rgba::Chroma::Interleaved { uv: &uv[shift..], stride };
-                let planes = video_rgba::Planes { width, height, y: &y[shift..], y_stride: stride, chroma };
+                let chroma = video_rgba::Chroma::Interleaved {
+                    uv: &uv[shift..],
+                    stride,
+                };
+                let planes = video_rgba::Planes {
+                    width,
+                    height,
+                    y: &y[shift..],
+                    y_stride: stride,
+                    chroma,
+                };
                 let _ = presenter.show(&planes, 0, settings::takes_nv12());
                 next += std::time::Duration::from_secs(1) / fps.max(1);
                 std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
@@ -1282,7 +1413,13 @@ impl VoiceHandle {
                     let mut settings = screen::Settings::new(id, size, quality, with_audio)?;
                     settings.follow = source.game;
                     settings.share = true;
-                    screen::Worker::start(settings, source.picked, preview, preview_wanted, followed)
+                    screen::Worker::start(
+                        settings,
+                        source.picked,
+                        preview,
+                        preview_wanted,
+                        followed,
+                    )
                 })
                 .await
                 .map_err(|_| "Screen capture worker could not start")??;
@@ -1662,11 +1799,7 @@ mod tests {
         let (callback, events) = collector::<StreamEvent>();
         let emitter = Events::new(move |event| callback(event));
         let connected = AtomicBool::new(false);
-        forward_stream(
-            stream::StreamStatus::WaitingForPeer,
-            &emitter,
-            &connected,
-        );
+        forward_stream(stream::StreamStatus::WaitingForPeer, &emitter, &connected);
         forward_stream(stream::StreamStatus::Securing, &emitter, &connected);
         forward_stream(stream::StreamStatus::Ready, &emitter, &connected);
         assert_eq!(
@@ -1730,7 +1863,13 @@ mod tests {
             assert!(stream.preview().is_none());
             let stats = stream.stats();
             assert_eq!(
-                (stats.codec, stats.width, stats.fps, stats.bitrate_kbps, stats.engine),
+                (
+                    stats.codec,
+                    stats.width,
+                    stats.fps,
+                    stats.bitrate_kbps,
+                    stats.engine
+                ),
                 ("H264", 0, 0.0, 0, "")
             );
             stream.stop();
@@ -1758,7 +1897,13 @@ mod tests {
         drop(watch);
         assert!(events.recv_timeout(Duration::from_millis(200)).is_err());
         // The watch's audio input left the call's mix with it.
-        assert!(handle.shared.streams.mix(None, true, false, false).is_none());
+        assert!(
+            handle
+                .shared
+                .streams
+                .mix(None, true, false, false)
+                .is_none()
+        );
     }
 
     #[test]

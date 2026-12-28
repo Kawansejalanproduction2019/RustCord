@@ -28,6 +28,7 @@ pub mod no_pending_count;
 mod no_reply_mention;
 pub mod open_in_app;
 pub mod pin_dms;
+pub mod quest_helper;
 mod platform_indicators;
 mod reverse_image_search;
 mod send_timestamps;
@@ -211,6 +212,7 @@ pub fn builtin() -> Vec<Box<dyn Plugin>> {
         Box::new(DoNotTrack),
         Box::new(BetterSessions),
         Box::new(auto_claim_gifts::AutoClaimGifts),
+        Box::new(quest_helper::QuestHelper),
     ]
 }
 

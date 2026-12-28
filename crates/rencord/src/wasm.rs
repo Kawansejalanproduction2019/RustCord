@@ -36,6 +36,17 @@ const CACHE: usize = 1024;
 const MAX_CHIPS: usize = 2;
 const MAX_TOTAL_CHIPS: usize = 4;
 
+/// Voice Tags ships inside RustCord, so it is in Your Plugins with no
+/// folder to copy: the same manifest and module as the importable example
+/// in `examples/plugins/voice-tags`, embedded at build time. It is off by
+/// default like every external plugin, and a copy the user put in the
+/// plugins folder themselves wins over this one (see [`External::reload`]).
+const BUNDLED_MANIFEST: &[u8] =
+    include_bytes!("../../../examples/plugins/voice-tags/manifest.json");
+const BUNDLED_WASM: &[u8] = include_bytes!("../../../examples/plugins/voice-tags/plugin.wasm");
+/// The id in that manifest, checked against it by a test.
+const BUNDLED_ID: &str = "voice-tags";
+
 fn plain(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -596,6 +607,8 @@ pub struct External {
 pub struct Entry {
     pub id: String,
     folder: PathBuf,
+    /// The copy embedded in RustCord, not a folder in the plugins folder.
+    bundled: bool,
     declared: ManifestInfo,
     values: BTreeMap<String, crate::SettingValue>,
     pub hash: Option<String>,
@@ -606,6 +619,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether this is the copy embedded in RustCord rather than a folder
+    /// the user added to the plugins folder.
+    pub fn bundled(&self) -> bool {
+        self.bundled
+    }
+
     pub fn enabled(&self) -> bool {
         self.guest.is_some()
     }
@@ -662,6 +681,23 @@ impl Entry {
     }
 }
 
+/// The bundled Voice Tags entry, off, as a scan of an empty folder finds it.
+fn bundled_entry() -> Option<Entry> {
+    let declared = parse_manifest(BUNDLED_MANIFEST)?;
+    Some(Entry {
+        id: declared.id.clone(),
+        folder: PathBuf::new(),
+        bundled: true,
+        declared,
+        values: BTreeMap::new(),
+        hash: None,
+        pending: false,
+        failed: false,
+        used: crate::Used::default(),
+        guest: None,
+    })
+}
+
 impl External {
     pub fn take_failure(&mut self) -> bool {
         std::mem::take(&mut self.notice)
@@ -672,32 +708,36 @@ impl External {
             scanned: true,
             ..Self::default()
         };
-        if !directory(root) {
-            return;
-        }
-        let Ok(files) = fs::read_dir(root) else {
-            return;
-        };
-        for (i, file) in files.take(65).enumerate() {
-            // Fail closed if an unseen folder might duplicate an id.
-            if i == 64 || file.is_err() {
-                self.entries.clear();
-                return;
-            }
-            let Ok(file) = file else { return };
-            let folder = file.path();
-            if let Some(declared) = manifest(&folder) {
-                self.entries.push(Entry {
-                    id: declared.id.clone(),
-                    folder,
-                    declared,
-                    values: BTreeMap::new(),
-                    hash: None,
-                    pending: false,
-                    failed: false,
-                    used: crate::Used::default(),
-                    guest: None,
-                });
+        // Whether a folder in the plugins folder already claims the
+        // bundled plugin's id. The user's own copy wins, so the bundled
+        // one is then not listed at all: one entry, never two.
+        let mut manual_bundled_id = false;
+        if directory(root) {
+            if let Ok(files) = fs::read_dir(root) {
+                for (i, file) in files.take(65).enumerate() {
+                    // Fail closed if an unseen folder might duplicate an id.
+                    if i == 64 || file.is_err() {
+                        self.entries.clear();
+                        break;
+                    }
+                    let Ok(file) = file else { break };
+                    let folder = file.path();
+                    if let Some(declared) = manifest(&folder) {
+                        manual_bundled_id |= declared.id == BUNDLED_ID;
+                        self.entries.push(Entry {
+                            id: declared.id.clone(),
+                            folder,
+                            bundled: false,
+                            declared,
+                            values: BTreeMap::new(),
+                            hash: None,
+                            pending: false,
+                            failed: false,
+                            used: crate::Used::default(),
+                            guest: None,
+                        });
+                    }
+                }
             }
         }
         self.entries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -708,6 +748,12 @@ impl External {
             }
         }
         self.entries.retain(|e| unique.contains(&e.folder));
+        if !manual_bundled_id {
+            if let Some(bundled) = bundled_entry() {
+                self.entries.push(bundled);
+                self.entries.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+        }
     }
 
     pub fn entries(&self) -> &[Entry] {
@@ -738,11 +784,24 @@ impl External {
         }
         let confirm = std::mem::take(&mut e.pending);
         e.failed = true;
-        if self.active >= BUDGET / MEMORY || manifest(&e.folder).as_ref() != Some(&e.declared) {
+        // The manifest is re-read and must still declare exactly what the
+        // enable screen showed; for the bundled plugin both come from the
+        // embedded copy, so nothing on disk can change them.
+        let declared_now = if e.bundled {
+            parse_manifest(BUNDLED_MANIFEST)
+        } else {
+            manifest(&e.folder)
+        };
+        if self.active >= BUDGET / MEMORY || declared_now.as_ref() != Some(&e.declared) {
             return;
         }
-        let Some(bytes) = read(&e.folder, "plugin.wasm", MODULE) else {
-            return;
+        let bytes = if e.bundled {
+            BUNDLED_WASM.to_vec()
+        } else {
+            let Some(bytes) = read(&e.folder, "plugin.wasm", MODULE) else {
+                return;
+            };
+            bytes
         };
         let hash = format!("{:x}", Sha256::digest(&bytes));
         let same = e.hash.as_ref() == Some(&hash);

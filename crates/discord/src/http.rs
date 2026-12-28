@@ -439,6 +439,18 @@ impl FriendRequest {
     }
 }
 
+/// The body Discord's desktop client sends to claim a quest reward:
+/// location 11 is the desktop Quest Home, platform 0 the desktop claim.
+fn claim_reward_body(traffic_sealed: Option<&str>) -> Value {
+    json!({
+        "platform": 0,
+        "location": 11,
+        "is_targeted": false,
+        "metadata_sealed": null,
+        "traffic_metadata_sealed": traffic_sealed,
+    })
+}
+
 /// A captcha the person solved goes back the way Discord's client sends it:
 /// as headers on the same request, sent again.
 fn captcha_headers(captcha: Option<&crate::model::CaptchaAnswer>) -> Vec<(&'static str, String)> {
@@ -1638,6 +1650,15 @@ impl Http {
         Ok(())
     }
 
+    /// "Claim Reward" for a finished quest, as from the desktop Quests
+    /// page: `POST /quests/{id}/claim-reward` with the quest's sealed
+    /// traffic metadata echoed back. Only ever sent on the person's own
+    /// click; nothing claims on its own.
+    pub async fn claim_quest_reward(&self, quest: Id, traffic_sealed: Option<&str>) -> Result<()> {
+        self.request(Method::POST, &format!("/quests/{quest}/claim-reward"), Some(claim_reward_body(traffic_sealed))).await?;
+        Ok(())
+    }
+
     /// The collectibles Shop's home tab (featured categories and products).
     pub async fn collectibles_shop(&self) -> Result<crate::commerce::Shop> {
         let path = "/collectibles-shop?tab=home&include_bundles=true&include_dynamic_blocks=true&variants_return_style=2&skip_num_categories=0";
@@ -1941,6 +1962,21 @@ fn describe_voice_message(attachments: &mut [Value], voice: &VoiceMessageMeta) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_reward_body_is_the_desktop_claim() {
+        assert_eq!(
+            claim_reward_body(Some("sealed")),
+            json!({
+                "platform": 0,
+                "location": 11,
+                "is_targeted": false,
+                "metadata_sealed": null,
+                "traffic_metadata_sealed": "sealed",
+            })
+        );
+        assert_eq!(claim_reward_body(None)["traffic_metadata_sealed"], Value::Null);
+    }
 
     #[test]
     fn dm_search_body_is_discord_webs() {

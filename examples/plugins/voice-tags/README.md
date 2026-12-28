@@ -7,9 +7,12 @@ label RustCord draws itself, supplied through the plugin API instead.
 
 ## Install
 
-Copy the folder holding `manifest.json` and `plugin.wasm` into RustCord's
-`plugins/` folder (next to `rencord.json`), open **Rencord Plugins → Your
-Plugins**, press **Reload**, then **Enable**. RustCord shows the module's
+Voice Tags is bundled with RustCord: open **Rencord Plugins → Your
+Plugins** and it is already there, off until you press **Enable**. The
+folder here is its source and the importable copy; putting that folder in
+RustCord's `plugins/` folder (next to `rencord.json`) yourself also works,
+and your copy then wins over the bundled one. Either way, RustCord shows
+the module's
 SHA-256 and, beside it, what the plugin may do, in plain language. Confirm
 only if both are what you expect. Like every external plugin, it turns off
 on reload, logout, account switch and restart, and must be confirmed again.

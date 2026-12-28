@@ -42,7 +42,7 @@ impl Plugin for VoiceEffects {
             SettingDef::number("echo", "Echo (%)", "", 0.0, 0.0, 100.0),
             SettingDef::bool("robot", "Robot", "", false),
             SettingDef::bool("radio", "Radio", "", false),
-            SettingDef::select("texture", "Texture (Custom only)",
+            SettingDef::select("texture", "Texture",
                 "Extra character layered over the Custom controls above.", "none",
                 &[("none", "None"), ("demon", "Demon"), ("underwater", "Underwater"),
                   ("megaphone", "Megaphone"), ("whisper", "Whisper"), ("stadium", "Stadium"),
@@ -59,6 +59,18 @@ pub struct Options {
     pub robot: bool,
     pub radio: bool,
     pub style: u8,
+}
+
+/// Whether the Custom controls (EQ, pitch, echo, Robot, Radio, Texture)
+/// are what [`options`] will use for this preset value. Every named preset
+/// overrides them; Custom — and an unknown value, which `options` also
+/// falls back to Custom for — leaves them in charge. The settings window
+/// greys the controls out exactly when this is false.
+pub fn preset_uses_custom_controls(preset: &str) -> bool {
+    !matches!(
+        preset,
+        "deep" | "bright" | "chipmunk" | "demon" | "underwater" | "megaphone" | "whisper" | "stadium" | "telephone" | "ghost" | "robot" | "radio"
+    )
 }
 
 fn texture(s: &PluginSettings) -> u8 {
@@ -147,6 +159,17 @@ mod tests {
         assert_eq!([STYLE_NONE, STYLE_DEMON, STYLE_UNDERWATER, STYLE_MEGAPHONE,
                     STYLE_WHISPER, STYLE_STADIUM, STYLE_TELEPHONE, STYLE_GHOST],
                    [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn only_named_presets_disable_the_custom_controls() {
+        for preset in ["deep", "bright", "chipmunk", "demon", "underwater", "megaphone", "whisper", "stadium", "telephone", "ghost", "robot", "radio"] {
+            assert!(!preset_uses_custom_controls(preset), "{preset}");
+        }
+        // Custom, and the unknown values options() falls back to Custom for.
+        assert!(preset_uses_custom_controls("custom"));
+        assert!(preset_uses_custom_controls("no-such-preset"));
+        assert!(preset_uses_custom_controls(""));
     }
 
     #[test]

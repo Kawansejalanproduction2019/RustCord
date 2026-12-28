@@ -685,6 +685,7 @@ mod tests {
     #[test]
     fn isolation_rejects_clicks_and_breaths_above_manual_sensitivity() {
         let _serial = test_serial();
+        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ISOLATION.store(true, Ordering::Release);
         GAIN_CONTROL.store(true, Ordering::Release);
         for (clicks, filtered) in [(true, false), (false, false), (true, true), (false, true)] {
@@ -714,6 +715,7 @@ mod tests {
     #[test]
     fn isolation_keeps_noise_onset_before_a_voiced_harmonic() {
         let _serial = test_serial();
+        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         ISOLATION.store(true, Ordering::Release);
         let mut processing = Processing::default();
         let mut gate = crate::activity::InputGate::default();

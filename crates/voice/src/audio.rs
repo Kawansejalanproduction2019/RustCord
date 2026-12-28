@@ -495,6 +495,7 @@ fn worker(
         }
         if gate.flush.swap(false, Ordering::AcqRel) {
             active.send_gate = crate::activity::InputGate::default();
+            active.listen.reset();
             // (Unmuted, reopened or rekeyed: a soundboard sound cut off by it stays off.)
             sounds.stop();
             // What played meanwhile goes too, so the echo canceller's two streams stay in step.
@@ -504,6 +505,9 @@ fn worker(
             }
         }
         if active.input_stream.is_none() || (!loopback && !gate.capture()) {
+            // Capture stopped (muted, missing or not ready): the monitor's
+            // echo/pitch delay must not replay the last words on return.
+            active.listen.reset();
             gate.level.store((-100.0f32).to_bits(), Ordering::Release);
             if !loopback {
                 CALL_INPUT_LEVEL.store((-100.0f32).to_bits(), Ordering::Relaxed);
@@ -523,21 +527,31 @@ fn worker(
             }
         }
         let speaker = crate::settings::output_gain();
+        let listen = !loopback && crate::settings::listen_to_mic();
+        if !listen {
+            // Turned off (or the mic test, which hears itself through the
+            // send gate): forget the monitor delay even if no frame arrives
+            // to notice the switch, so old words cannot leak back in.
+            active.listen.reset();
+        }
         for _ in 0..QUEUE {
             let Ok(mut frame) = active.input.pop() else {
                 break;
             };
             if !gate.capture() {
                 active.send_gate.forget();
+                active.listen.reset();
                 continue;
             }
             // The sensitivity and meters judge the microphone's own level, not the gain
             // control's: raised room noise must not open the gate.
             let raised = processing.apply(&mut frame);
             // "Listen to Microphone": your own voice, mixed in by the speaker callback.
-            // A full ring drops the frame, which bounds the delay.
-            if !loopback && crate::settings::listen_to_mic() {
-                let mut own = frame;
+            // A full ring drops the frame, which bounds the delay. The copy
+            // runs through its own effects processor, so you hear the preset
+            // you send with, below the sensitivity threshold too, without
+            // touching the send gate's echo/pitch state or the sent frame.
+            if let Some(mut own) = active.listen.frame(&frame, listen) {
                 crate::settings::scale(&mut own, speaker);
                 let _ = active.monitor.push(own);
             }
@@ -664,10 +678,89 @@ fn speakers_that_never_play_are_reopened_less_and_less_often() {
     assert!(activity.stalled(&gate, start + Duration::from_secs(65), &mut tries));
 }
 
+/// "Listen to Microphone"'s own copy of the microphone, through its own
+/// effects processor: continuous while listening (so echo and pitch sound
+/// as they do to the other side), separate from the send gate's state (so
+/// monitoring never feeds or drains what is sent, and the sent frame is
+/// never processed twice). Reset whenever listening or capture stops, so
+/// its delay cannot replay words from before the break. With no effect
+/// chosen the copy is the dry frame, exactly as before.
+#[derive(Default)]
+struct Listen {
+    effects: crate::effects::Processor,
+    on: bool,
+}
+impl Listen {
+    fn reset(&mut self) {
+        self.effects.reset();
+        self.on = false;
+    }
+    /// The frame to monitor, or `None` while not listening. Heard below
+    /// the send threshold too: checking your own microphone is the point.
+    fn frame(&mut self, frame: &Frame, listen: bool) -> Option<Frame> {
+        if !listen {
+            self.reset();
+            return None;
+        }
+        if !self.on {
+            self.effects.reset();
+            self.on = true;
+        }
+        let mut own = *frame;
+        self.effects.apply(&mut [], &mut own);
+        Some(own)
+    }
+}
+
+#[test]
+fn listen_monitor_hears_the_effect_and_reset_clears_its_delay() {
+    let _serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dry: Frame = std::array::from_fn(|i| 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin());
+    // No effect chosen: the monitor copy is the dry frame, and the sent
+    // frame is untouched either way.
+    crate::effects::set_voice_effects(crate::effects::VoiceEffects::default());
+    let mut listen = Listen::default();
+    assert_eq!(listen.frame(&dry, true), Some(dry));
+    assert_eq!(listen.frame(&dry, false), None);
+    // Telephone preset: your own ears get the narrow band too, quieter
+    // under the band, not the dry microphone.
+    crate::effects::set_voice_effects(crate::effects::VoiceEffects {
+        eq: [0, 2, 0],
+        style: crate::effects::STYLE_TELEPHONE,
+        ..Default::default()
+    });
+    let heard = listen.frame(&dry, true).expect("listening");
+    assert!(heard != dry, "monitor must not bypass the effects");
+    let rms = |f: &Frame| (f.iter().map(|s| s * s).sum::<f32>() / 960.0).sqrt();
+    assert!(rms(&heard) < rms(&dry) * 0.7, "telephone band cuts the low tone: {} vs {}", rms(&heard), rms(&dry));
+    // Full echo, then a break (mute, flush or listen off all reset): the
+    // delay must not replay the loud frame into the silence after it.
+    crate::effects::set_voice_effects(crate::effects::VoiceEffects { echo: 100, ..Default::default() });
+    // Control: without a break the echo tail really is in the delay.
+    let mut control = Listen::default();
+    assert!(control.frame(&[0.5; 960], true).is_some());
+    let tail = (0..10).filter_map(|_| control.frame(&[0.0; 960], true)).any(|f| f != [0.0; 960]);
+    assert!(tail, "echo preset left no tail to clear");
+    let mut listen = Listen::default();
+    assert!(listen.frame(&[0.5; 960], true).is_some());
+    listen.reset();
+    for _ in 0..10 {
+        assert_eq!(listen.frame(&[0.0; 960], true), Some([0.0; 960]), "reset left words in the monitor echo delay");
+    }
+    // Same through the listen switch itself.
+    assert!(listen.frame(&[0.5; 960], true).is_some());
+    assert_eq!(listen.frame(&[0.5; 960], false), None);
+    for _ in 0..10 {
+        assert_eq!(listen.frame(&[0.0; 960], true), Some([0.0; 960]), "listen off/on leaked the monitor echo delay");
+    }
+    crate::effects::set_voice_effects(crate::effects::VoiceEffects::default());
+}
+
 struct Streams {
     // Reuse the host that owns these streams for polling and microphone retries.
     host: cpal::Host,
     send_gate: crate::activity::InputGate,
+    listen: Listen,
     output_activity: SpeakerActivity,
     input_callbacks: u64,
     input_activity: Instant,
@@ -739,6 +832,7 @@ impl Streams {
         Ok(Self {
             host,
             send_gate: crate::activity::InputGate::default(),
+            listen: Listen::default(),
             output_activity: SpeakerActivity::new(gate),
             input_callbacks: gate.input_callbacks.load(Ordering::Acquire),
             input_activity: Instant::now(),

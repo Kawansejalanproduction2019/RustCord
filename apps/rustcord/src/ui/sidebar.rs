@@ -2855,10 +2855,31 @@ impl RustCord {
                             let p = ui.painter_at(Rect::from_min_max(row.min, pos2(right, row.bottom())));
                             let fg = if vresp.hovered() { t.interactive_hover } else { t.channel_default };
                             let fg = self.role_color_in(Some(gid), uid, "voiceUsers").unwrap_or(fg);
+                            let mut after_name = av.right() + 8.0;
                             if uname.is_empty() {
-                                super::chat_placeholder::name_bar(ui, pos2(av.right() + 8.0, r.center().y), 72.0, t.text_normal);
+                                super::chat_placeholder::name_bar(ui, pos2(after_name, r.center().y), 72.0, t.text_normal);
+                                after_name += 72.0;
                             } else {
-                                super::paint_text_emoji(ui, &p, pos2(av.right() + 8.0, r.center().y), &uname, FontId::proportional(14.0), fg);
+                                let drawn = super::paint_text_emoji(ui, &p, pos2(after_name, r.center().y), &uname, FontId::proportional(14.0), fg);
+                                after_name = drawn.right();
+                            }
+                            // The worn server tag, as in chat and the member
+                            // list, then how long they have been seen in this
+                            // channel. Each only where it fits before the marks.
+                            if let Some((tag, badge)) = user.as_ref().and_then(|u| u.server_tag()) {
+                                let w = super::tag_chip_width(&p, &tag, badge.is_some());
+                                if after_name + 4.0 + w <= right {
+                                    super::paint_tag_chip(ui, &p, after_name + 4.0, r.center().y, &tag, badge.as_deref(), &t);
+                                    after_name += 4.0 + w;
+                                }
+                            }
+                            if let Some(secs) = self.store.voice_elapsed_secs(*id, uid) {
+                                let label = rencord::plugins::ui_plugins::call_time(secs, false);
+                                let w = p.layout_no_wrap(label.clone(), FontId::monospace(11.0), t.text_muted).size().x;
+                                if after_name + 6.0 + w <= right {
+                                    p.text(pos2(after_name + 6.0, r.center().y), Align2::LEFT_CENTER, label, FontId::monospace(11.0), t.text_muted);
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                                }
                             }
                             if flags.streaming && vresp.contains_pointer() && self.member_drag.is_none() && self.profile.is_none() {
                                 stream_hover = Some((uid, *id, pos2(ui.max_rect().right() + 8.0, row.top() - 40.0), r));

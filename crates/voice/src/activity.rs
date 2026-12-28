@@ -50,11 +50,15 @@ impl Default for InputGate {
     }
 }
 impl InputGate {
-    /// `threshold`: dBFS, or `i16::MIN` for Push to Talk held and `i16::MAX` released;
-    /// `None` sends everything. `speech` is Voice Isolation's verdict on the frame (`None`
-    /// while it is off): with it, only speech above the threshold opens the gate or keeps
-    /// it open. Typing and breathing in a pause stay home, while anything within 200 ms of
-    /// a voice goes out with it, so sentences come through whole.
+    /// `threshold`: dBFS, or `i16::MIN` for Push to Talk held and `i16::MAX` for
+    /// nothing sent (Push to Talk let go past its release delay, or Push to Mute
+    /// held); `None` sends everything. `speech` is Voice Isolation's verdict on the
+    /// frame (`None` while it is off): with it, only speech above the threshold opens
+    /// the gate or keeps it open. Typing and breathing in a pause stay home, while
+    /// anything within 200 ms of a voice goes out with it, so sentences come through
+    /// whole. That hold is voice activity's alone: at `i16::MAX` the gate closes at
+    /// once and keeps nothing, so what was said while Push to Mute was held cannot
+    /// go out as the start of the next word.
     pub fn apply(&mut self, frame: &mut [f32; 960], threshold: Option<i16>, speech: Option<bool>) -> bool {
         self.lead = 0;
         let Some(threshold) = threshold else {
@@ -63,6 +67,14 @@ impl InputGate {
             self.forget();
             return true;
         };
+        if threshold == i16::MAX {
+            self.remaining = 0;
+            self.gain = 0.0;
+            self.forget();
+            frame.fill(0.0);
+            self.effects.reset();
+            return false;
+        }
         let closing = self.remaining > 0;
         let held = threshold == i16::MIN;
         let threshold = f32::from(threshold.clamp(-80, 0)) - if closing { 3.0 } else { 0.0 };
@@ -206,6 +218,29 @@ mod tests {
         assert!(!gate.apply(&mut [0.0005; 960], Some(-55), None));
         gate.forget();
         assert!(gate.apply(&mut [0.1; 960], Some(-55), None) && gate.take_lead().is_empty());
+    }
+
+    #[test]
+    fn push_to_mute_closes_at_once_and_keeps_nothing() {
+        // Talking in voice activity, then Push to Mute (i16::MAX): the very
+        // next frame is silent, with no 200 ms hold and no fade.
+        let mut gate = InputGate::default();
+        assert!(gate.apply(&mut [0.1; 960], Some(-55), None));
+        let mut cough = [0.1; 960];
+        assert!(!gate.apply(&mut cough, Some(i16::MAX), None));
+        assert_eq!(cough, [0.0; 960]);
+        // What was said while it was held is not kept as a lead-in either:
+        // the next word starts at its own frame, not with the cough.
+        assert!(!gate.apply(&mut [0.1; 960], Some(i16::MAX), None));
+        assert!(gate.apply(&mut [0.1; 960], Some(-55), None));
+        assert!(gate.take_lead().is_empty());
+        // Push to Talk let go past its release delay closes the same way,
+        // however loud the frame is.
+        let mut gate = InputGate::default();
+        assert!(gate.apply(&mut [0.1; 960], Some(i16::MIN), None));
+        let mut tail = [0.5; 960];
+        assert!(!gate.apply(&mut tail, Some(i16::MAX), None));
+        assert_eq!(tail, [0.0; 960]);
     }
 
     #[test]

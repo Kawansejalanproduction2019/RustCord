@@ -233,6 +233,8 @@ pub(crate) fn cameras_enabled() -> bool {
 
 /// Push to Talk: 0 = off (voice activity), 1 = on and the key is up, 2 = held.
 static PUSH_TO_TALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Push to Mute's key is held: nothing is sent, in either input mode.
+static PUSH_TO_MUTE: AtomicBool = AtomicBool::new(false);
 
 /// Input mode: `None` sends while you speak (voice activity); `Some(held)` is Push to
 /// Talk, sending everything while the key is held and nothing otherwise. The mic test
@@ -246,9 +248,19 @@ pub fn set_push_to_talk(mode: Option<bool>) {
     PUSH_TO_TALK.store(value, Ordering::Release);
 }
 
+/// Push to Mute: while its key is held, nothing is sent, whatever the input
+/// mode says. The mic test keeps using the input sensitivity.
+pub fn set_push_to_mute(held: bool) {
+    PUSH_TO_MUTE.store(held, Ordering::Release);
+}
+
 /// The call's send threshold: the input sensitivity, or with Push to Talk a level
-/// nothing reaches (key up) or everything does (key held).
+/// nothing reaches (key up) or everything does (key held). Push to Mute held
+/// is a level nothing reaches, in either mode.
 pub(crate) fn call_threshold_db() -> i16 {
+    if PUSH_TO_MUTE.load(Ordering::Acquire) {
+        return i16::MAX;
+    }
     match PUSH_TO_TALK.load(Ordering::Acquire) {
         1 => i16::MAX,
         2 => i16::MIN,

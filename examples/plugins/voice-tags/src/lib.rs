@@ -50,9 +50,19 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    // Only positions starting with the needle's first byte (a quote, for
+    // every key) can match. Comparing a window at every byte instead
+    // burned the host's whole fuel budget on a realistic request: a
+    // 498-byte request ran out, a 355-byte synthetic one barely fit.
+    let last = haystack.len() - needle.len();
+    let mut at = 0;
+    while at <= last {
+        if haystack[at] == needle[0] && &haystack[at..at + needle.len()] == needle {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The value after `"key":`, with spaces skipped, within `from`.
@@ -194,27 +204,35 @@ impl Answer {
         self.len += bytes.len();
     }
 
-    /// A JSON string, escaped.
+    /// A JSON string, escaped. Runs of ordinary bytes (a badge URL is
+    /// mostly those) are copied in one go, not a call per byte.
     fn quoted(&mut self, bytes: &[u8]) {
         self.raw(b"\"");
-        for byte in bytes {
-            match byte {
-                b'"' => self.raw(b"\\\""),
-                b'\\' => self.raw(b"\\\\"),
-                0x00..=0x1f => {
-                    let hex = b"0123456789abcdef";
-                    self.raw(&[
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        hex[(byte >> 4) as usize],
-                        hex[(byte & 0xf) as usize],
-                    ]);
-                }
-                _ => self.raw(&[*byte]),
+        let mut run = 0;
+        for (i, byte) in bytes.iter().enumerate() {
+            let escape: &[u8] = match byte {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x00..=0x1f => b"",
+                _ => continue,
+            };
+            self.raw(&bytes[run..i]);
+            if escape.is_empty() {
+                let hex = b"0123456789abcdef";
+                self.raw(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    hex[(byte >> 4) as usize],
+                    hex[(byte & 0xf) as usize],
+                ]);
+            } else {
+                self.raw(escape);
             }
+            run = i + 1;
         }
+        self.raw(&bytes[run..]);
         self.raw(b"\"");
     }
 

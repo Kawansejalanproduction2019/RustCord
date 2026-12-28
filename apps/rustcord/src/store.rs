@@ -3255,6 +3255,7 @@ impl Store {
             return false;
         }
         self.keep_thread(&mut m);
+        m.author = self.remember_user(m.author.clone());
         let Some(cm) = self.messages.get_mut(&m.channel_id) else { return false };
         // Reading history a jump left short of the present: a new message
         // isn't put after it (it would look like the next one), and the
@@ -3263,7 +3264,6 @@ impl Store {
             cm.present.clear();
             return false;
         }
-        m.author = self.remember_user(m.author.clone());
         // Replace RustCord's optimistic copy when the gateway echoes it back.
         if let Some(nonce) = m.nonce_string() {
             cm.list.retain(|x| !((x.meta.pending || x.meta.failed) && x.author.id == m.author.id && x.nonce_string().as_deref() == Some(nonce.as_str())));

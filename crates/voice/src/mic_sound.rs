@@ -345,6 +345,7 @@ mod tests {
 
     #[test]
     fn a_closed_gate_sends_the_sound_alone() {
+        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (mut send, mut play) = channel();
         let mut gate = InputGate::default();
         // Push to Talk up (the gate's i16::MAX): the microphone stays home, the sound goes.

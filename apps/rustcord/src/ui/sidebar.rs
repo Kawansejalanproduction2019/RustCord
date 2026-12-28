@@ -3115,7 +3115,7 @@ impl RustCord {
             (icon::MAIL, crate::i18n::tr("Message Requests"), None, requests),
             (icon::NITRO, crate::i18n::tr(nitro), Some(StorePage::Nitro), 0),
             (icon::SHOP, crate::i18n::tr("Shop"), Some(StorePage::Shop), 0),
-            (icon::QUESTS, crate::i18n::tr("Quests"), Some(StorePage::Quests), 0),
+            (icon::QUESTS, crate::i18n::tr("Quests"), Some(StorePage::Quests), self.quest_claimable_badge()),
         ] {
             if page.is_none() && !any_request {
                 continue;

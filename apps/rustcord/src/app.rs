@@ -687,6 +687,10 @@ pub struct RustCord {
     pub quests_claimed_tab: bool,
     /// Quests QuestHelper has already reminded about this run.
     pub quest_reminded: HashSet<Id>,
+    /// When QuestHelper next checks the quest list on its own (it checks
+    /// after login and every half hour while the plugin is on, so a
+    /// reminder never waits for the Quests page to be opened).
+    pub quest_helper_checks: rencord::plugins::quest_helper::CheckSchedule,
     pub shop: Option<Result<discord::commerce::Shop, String>>,
     /// Your subscriptions, as `ui::nitro` last loaded them (Nitro Home,
     /// and whether custom emoji are yours to use).
@@ -1278,6 +1282,7 @@ impl RustCord {
             orbs: None,
             quests_claimed_tab: false,
             quest_reminded: HashSet::new(),
+            quest_helper_checks: Default::default(),
             shop: None,
             nitro: None,
             nitro_perk_sync: None,
@@ -1565,6 +1570,9 @@ impl RustCord {
         self.backend.send(Command::CustomActivity(None));
         self.close_session_ui();
         self.forget_loaded();
+        // Quest reminders were the last account's; the next account is
+        // reminded about its own waiting rewards.
+        self.quest_reminded.clear();
         // Unlike Ctrl+R (`refresh`), nothing staged stays: files attached in a
         // channel both accounts are in would go out with the next account's
         // message, and a poll, thread draft, favourite GIFs or emoji uses
@@ -2068,6 +2076,7 @@ impl RustCord {
         self.dismissed_calls.clear();
         self.gif_trending = None;
         self.quests = None;
+        self.quest_helper_checks.reset();
         self.shop = None;
         self.nitro = None;
         self.nitro_perk_sync = None;
@@ -2600,14 +2609,14 @@ impl RustCord {
                     // only reminds; claiming stays a click on the tile.
                     if let Some(plugin) = self.rencord.enabled(rencord::plugins::quest_helper::ID) {
                         let filters = rencord::plugins::quest_helper::Filters::from_settings(&plugin.settings);
-                        let waiting: Vec<(Id, String)> = rencord::plugins::quest_helper::reminders(&list, &filters)
+                        let waiting: Vec<(Id, String, String)> = rencord::plugins::quest_helper::reminders(&list, &filters)
                             .into_iter()
                             .filter(|q| !self.quest_reminded.contains(&q.id))
-                            .map(|q| (q.id, q.config.messages.quest_name.clone()))
+                            .map(|q| (q.id, q.config.messages.quest_name.clone(), rencord::plugins::quest_helper::reward_label(q)))
                             .collect();
-                        for (id, name) in waiting {
+                        for (id, name, reward) in waiting {
                             self.quest_reminded.insert(id);
-                            self.toast(crate::i18n::trf("Quest finished: {name}. Its reward is waiting to be claimed on the Quests page.", &[("name", &name)]), false);
+                            self.toast(crate::i18n::trf("Quest finished: {name} \u{2014} {reward} waiting. Open Quests and click Claim Reward.", &[("name", &name), ("reward", &reward)]), false);
                         }
                     }
                     self.quests = Some(Ok(list));
@@ -6927,6 +6936,7 @@ impl eframe::App for RustCord {
         self.translate_online_tick();
         self.invites_tick(ctx);
         self.gifts_tick(ctx);
+        self.quest_helper_tick();
         if let (Some(action), Some(ch)) = (DEV_ACTION.lock().ok().and_then(|mut a| a.take()), self.current_channel) {
             match action {
                 DevAction::Send(text) => self.send_message(ch, text),

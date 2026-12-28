@@ -164,6 +164,7 @@ fn malformed_results_and_traps_disable_without_changing_text() {
             assert_eq!(host.entries[0].enabled(), i < 3, "{body}");
         }
         assert!(host.entries[0].failed);
+        assert!(host.entries[0].last_error().is_some(), "{body}");
         assert!(host.take_failure());
         assert!(!host.take_failure());
         assert_eq!(host.active, 0);
@@ -430,6 +431,7 @@ fn decorate_failures_fall_back_and_disable_at_three() {
             assert_eq!(host.entries[0].enabled(), i < 3, "{answer}");
         }
         assert!(host.entries[0].failed);
+        assert!(host.entries[0].last_error().is_some(), "{answer}");
         assert!(host.take_failure());
         assert_eq!(host.active, 0);
     }
@@ -634,7 +636,7 @@ fn bundled_voice_tags_is_listed_off_and_runs_when_enabled() {
         assert!(host.entries[0].pending && !host.entries[0].enabled());
         assert_eq!(
             host.entries[0].hash.as_deref(),
-            Some("c23d6b3cea35d63e778956c295e27ef3daa620cf33557a676141b221a8f14e59")
+            Some("04dffa13d252cfc48911b77698e33cbd600cbd21d6c61992eef3b48dc4c1aeed")
         );
         host.enable(0);
         assert!(host.entries[0].enabled());
@@ -685,4 +687,97 @@ fn a_manual_voice_tags_copy_wins_over_the_bundled_one() {
     assert_eq!(host.entries.len(), 1);
     assert!(host.entries[0].bundled());
     assert!(!host.entries[0].enabled());
+}
+
+
+#[test]
+fn bundled_voice_tags_survives_a_realistic_voice_list() {
+    // Regression: in a real voice list the bundled plugin disabled
+    // itself after an error. Its request there is ~500 bytes (19-digit
+    // snowflakes, a real badge URL), and at the old 100,000 fuel budget
+    // the guest ran out mid-answer; the synthetic request above is
+    // 355 bytes and barely fit. Every participant here must get an
+    // answer and the plugin must stay enabled.
+    let mut host = External::default();
+    host.reload(&PathBuf::from("/nonexistent/rencord-plugins"));
+    start(&mut host, 0);
+    assert!(host.entries[0].enabled());
+    let badge = "https://cdn.discordapp.com/guild-tag-badges/1234567890123456789/abcdef0123456789abcdef0123456789.png?size=32";
+    let people = [
+        ("sabella", "sabella", Some(("ZORA", badge)), Some(50 * 3600 + 24 * 60 + 10)),
+        ("alunaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Aluna \u{2728}\u{1f319} the very long global name here ok", Some(("\u{2728} MOON", badge)), Some(479 * 3600 + 52 * 60 + 35)),
+        ("haru", "haru", Some(("ZORA", badge)), Some(7 * 3600 + 40 * 60 + 6)),
+        ("tiaraaaa", "Tiaraaaa \u{1f496}\u{1f496}\u{1f496}", None, None),
+        ("aalisya", "aalisya", Some(("\u{3042}\u{3044}\u{3046}\u{3048}\u{304a}\u{304b}\u{304d}\u{304f}\u{3051}\u{3053}\u{3055}\u{3057}", badge)), Some(14 * 60 + 38)),
+    ];
+    for (i, (username, global, tag, elapsed)) in people.iter().enumerate() {
+        let req = VoiceParticipantRequest {
+            channel_id: "1234567890123456789".into(),
+            guild_id: Some("9876543210987654321".into()),
+            user_id: format!("100000000000000000{i}"),
+            username: username.to_string(),
+            global_name: Some(global.to_string()),
+            bot: false,
+            server_tag: tag.map(|(t, b)| ServerTagInfo {
+                tag: t.into(),
+                badge: Some(b.into()),
+                guild_id: Some("1234567890123456789".into()),
+            }),
+            muted: i % 2 == 0,
+            deafened: false,
+            streaming: i == 1,
+            video: i == 2,
+            elapsed_secs: *elapsed,
+            is_me: i == 0,
+        };
+        let answer = host
+            .decorate_voice_participant(&req)
+            .unwrap_or_else(|| panic!("{username} got no answer"));
+        assert_eq!(answer.chips.len(), usize::from(tag.is_some()), "{username}");
+        match elapsed {
+            Some(_) => assert!(matches!(answer.label, LabelDecision::Text(..)), "{username}"),
+            None => assert_eq!(answer.label, LabelDecision::Hidden, "{username}"),
+        }
+        assert!(host.entries[0].enabled(), "disabled after {username}");
+        assert_eq!(host.entries[0].last_error(), None, "{username}");
+    }
+    // The 50-hour label, exactly as the core would draw it.
+    let mut req = request(50 * 3600 + 24 * 60 + 10);
+    req.channel_id = "1234567890123456789".into();
+    req.user_id = "1000000000000000009".into();
+    let answer = host.decorate_voice_participant(&req).unwrap();
+    assert_eq!(
+        answer.label,
+        LabelDecision::Text("50:24:10".into(), Tone::Neutral)
+    );
+}
+
+#[test]
+fn bundled_failure_degrades_per_participant_without_disabling() {
+    // One odd participant (a tag carrying a control character, which
+    // the host refuses in a chip) must not kill the bundled plugin:
+    // that participant falls back to the core chip, the reason is
+    // recorded, and everyone else still gets decorated.
+    let mut host = External::default();
+    host.reload(&PathBuf::from("/nonexistent/rencord-plugins"));
+    start(&mut host, 0);
+    let mut odd = request(60);
+    odd.server_tag = Some(ServerTagInfo {
+        tag: "A\u{1}B".into(),
+        badge: None,
+        guild_id: Some("222".into()),
+    });
+    for _ in 0..5 {
+        assert!(host.decorate_voice_participant(&odd).is_none());
+        assert!(host.entries[0].enabled(), "bundled plugin stays on");
+        assert!(!host.entries[0].failed);
+    }
+    assert_eq!(
+        host.entries[0].last_error(),
+        Some("it gave an invalid answer")
+    );
+    assert!(!host.take_failure(), "no disable notice for a degrade");
+    let answer = host.decorate_voice_participant(&request(754)).unwrap();
+    assert_eq!(answer.chips[0].text, "RSWN");
+    assert!(host.entries[0].enabled());
 }

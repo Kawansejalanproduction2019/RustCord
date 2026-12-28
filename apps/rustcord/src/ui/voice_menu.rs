@@ -361,36 +361,174 @@ pub fn paint_slider(ui: &mut Ui, t: &Theme, id: egui::Id, track: Rect, value: &m
 }
 
 pub fn paint_slider_fmt(ui: &mut Ui, t: &Theme, id: egui::Id, track: Rect, value: &mut f32, max: f32, text: impl Fn(f32) -> String) -> (bool, bool) {
-    let resp = ui.interact(track, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    paint_slider_range(ui, t, id, track, value, 0.0, max, 1.0, true, "", text)
+}
+
+/// Where `value` sits between `min` and `max`, 0..=1 (a negative minimum
+/// puts zero in the middle of a symmetric range, not at the left edge).
+pub fn slider_fraction(value: f32, min: f32, max: f32) -> f32 {
+    if !(max > min) {
+        return 0.0;
+    }
+    ((value.clamp(min, max) - min) / (max - min)).clamp(0.0, 1.0)
+}
+
+/// The value at `fraction` of the track, snapped to `step` from `min` and
+/// clamped to the range (the ends stay reachable even off-step).
+pub fn slider_value_at(fraction: f32, min: f32, max: f32, step: f32) -> f32 {
+    if !(max > min) {
+        return min;
+    }
+    let raw = min + fraction.clamp(0.0, 1.0) * (max - min);
+    slider_snapped(raw, min, max, step)
+}
+
+/// `value` moved by `delta`, snapped to `step` from `min` and clamped.
+pub fn slider_stepped(value: f32, delta: f32, min: f32, max: f32, step: f32) -> f32 {
+    slider_snapped(value + delta, min, max, step)
+}
+
+fn slider_snapped(value: f32, min: f32, max: f32, step: f32) -> f32 {
+    if !(max > min) {
+        return min;
+    }
+    let value = value.clamp(min, max);
+    if step <= 0.0 || !step.is_finite() {
+        return value;
+    }
+    // Snap on the absolute step grid, so a symmetric range lands exactly
+    // on zero and fractional ranges keep their quarter values.
+    let snapped = (value / step).round_ties_even() * step;
+    snapped.clamp(min, max)
+}
+
+/// The filled part of the track as fractions: from the left edge, or from
+/// zero when the range crosses it, so a bass cut reads as a cut from flat
+/// rather than a half-full bar at 0 dB.
+pub fn slider_fill(value: f32, min: f32, max: f32) -> (f32, f32) {
+    let at = slider_fraction(value, min, max);
+    if min < 0.0 && max > 0.0 {
+        let zero = slider_fraction(0.0, min, max);
+        (zero.min(at), zero.max(at))
+    } else {
+        (0.0, at)
+    }
+}
+
+fn set_slider(value: &mut f32, next: f32, changed: &mut bool) {
+    if (next - *value).abs() > f32::EPSILON {
+        *value = next;
+        *changed = true;
+    }
+}
+
+/// Discord's slider over any range: 4 px visible track, accent fill, white
+/// 16 px grabber, value bubble while hovered, dragged or focused. Click,
+/// drag and (while focused) arrow / Home / End / Page keys move it by
+/// `step`. A disabled slider paints muted and takes no input.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_slider_range(
+    ui: &mut Ui,
+    t: &Theme,
+    id: egui::Id,
+    track: Rect,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    enabled: bool,
+    label: &str,
+    text: impl Fn(f32) -> String,
+) -> (bool, bool) {
+    let enabled = enabled && ui.is_enabled();
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let mut resp = ui.interact(track, id, sense);
+    if enabled {
+        resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    }
     // The grabber travels 5 px short of each end, like Discord's.
     let travel = track.shrink2(vec2(5.0, 0.0));
     let mut changed = false;
-    if resp.is_pointer_button_down_on() || resp.clicked() {
+    if enabled && (resp.is_pointer_button_down_on() || resp.clicked()) {
         if let Some(p) = ui.ctx().pointer_interact_pos() {
-            let v = (((p.x - travel.left()) / travel.width()).clamp(0.0, 1.0) * max).round();
-            if (v - *value).abs() > f32::EPSILON {
-                *value = v;
-                changed = true;
-            }
+            let fraction = (p.x - travel.left()) / travel.width().max(1.0);
+            set_slider(value, slider_value_at(fraction, min, max, step), &mut changed);
         }
     }
-    let frac = (*value / max).clamp(0.0, 1.0);
+    if enabled && resp.has_focus() {
+        let step = if step > 0.0 && step.is_finite() { step } else { (max - min).abs() / 100.0 };
+        let delta = ui.input_mut(|i| {
+            let mut delta = 0.0;
+            for (key, by) in [
+                (egui::Key::ArrowLeft, -step),
+                (egui::Key::ArrowDown, -step),
+                (egui::Key::ArrowRight, step),
+                (egui::Key::ArrowUp, step),
+                (egui::Key::PageDown, -step * 10.0),
+                (egui::Key::PageUp, step * 10.0),
+            ] {
+                if i.consume_key(egui::Modifiers::NONE, key) {
+                    delta += by;
+                }
+            }
+            delta
+        });
+        if delta != 0.0 {
+            let stepped = slider_stepped(*value, delta, min, max, step);
+            set_slider(value, stepped, &mut changed);
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home)) {
+            set_slider(value, min, &mut changed);
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::End)) {
+            set_slider(value, max, &mut changed);
+        }
+    }
+    if changed {
+        resp.mark_changed();
+    }
+    let shown = value.clamp(min.min(max), min.max(max));
+    let (fill_from, fill_to) = slider_fill(shown, min, max);
     let bar = Rect::from_center_size(track.center(), vec2(track.width(), 4.0));
-    let x = travel.left() + frac * travel.width();
+    let x = travel.left() + slider_fraction(shown, min, max) * travel.width();
     let p = ui.painter();
-    p.rect_filled(bar, 2.0, t.bg_tertiary.lerp_to_gamma(Color32::WHITE, 0.08));
-    p.rect_filled(bar.with_max_x(x), 2.0, t.accent);
+    // A track that stays visible on the dark dialog surface, unlike egui's
+    // own slider rail; muted (not accent) while disabled.
+    let rail = if enabled {
+        t.bg_tertiary.lerp_to_gamma(Color32::WHITE, 0.22)
+    } else {
+        t.bg_tertiary.lerp_to_gamma(Color32::WHITE, 0.10)
+    };
+    p.rect_filled(bar, 2.0, rail);
+    if min < 0.0 && max > 0.0 {
+        // The flat (zero) point, so the centre reads as neutral.
+        let zero_x = travel.left() + slider_fraction(0.0, min, max) * travel.width();
+        p.line_segment(
+            [pos2(zero_x, bar.top() - 3.0), pos2(zero_x, bar.bottom() + 3.0)],
+            Stroke::new(1.0_f32, if enabled { t.interactive_normal } else { t.interactive_muted }),
+        );
+    }
+    let fill = Rect::from_min_max(
+        pos2(travel.left() + fill_from * travel.width(), bar.top()),
+        pos2(travel.left() + fill_to * travel.width(), bar.bottom()),
+    );
+    if fill.width() > 0.5 {
+        p.rect_filled(fill, 2.0, if enabled { t.accent } else { t.interactive_muted });
+    }
     let knob = pos2(x, track.center().y);
     p.circle_filled(knob + vec2(0.0, 1.0), 8.5, Color32::from_black_alpha(70));
-    p.circle_filled(knob, 8.0, Color32::WHITE);
-    if resp.hovered() || resp.dragged() {
+    p.circle_filled(knob, 8.0, if enabled { Color32::WHITE } else { t.interactive_muted });
+    if enabled && resp.has_focus() {
+        p.circle_stroke(knob, 10.5, Stroke::new(2.0_f32, t.accent));
+    }
+    if enabled && (resp.hovered() || resp.dragged() || resp.has_focus()) {
         // The value in a dark bubble over the grabber.
         let tip = ui.ctx().layer_painter(egui::LayerId::new(Order::Tooltip, id.with("tip")));
-        let g = tip.layout_no_wrap(text(*value), label_font(), Color32::WHITE);
+        let g = tip.layout_no_wrap(text(shown), label_font(), Color32::WHITE);
         let bubble = Rect::from_center_size(pos2(knob.x, track.top() - 14.0), g.size() + vec2(16.0, 10.0));
         tip.rect_filled(bubble, 6.0, Color32::from_rgb(0x11, 0x12, 0x14));
         tip.galley(bubble.center() - g.size() / 2.0, g, Color32::WHITE);
     }
+    let spoken = if label.is_empty() { text(shown) } else { format!("{label}: {}", text(shown)) };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, enabled, spoken.clone()));
     (changed, resp.drag_stopped() || resp.clicked())
 }
 
@@ -1349,4 +1487,42 @@ pub fn left_half(r: f32) -> Rounding {
 
 pub fn right_half(r: f32) -> Rounding {
     Rounding { nw: 0.0, sw: 0.0, ne: r, se: r }
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::{slider_fill, slider_fraction, slider_stepped, slider_value_at};
+
+    #[test]
+    fn a_negative_range_puts_zero_in_the_middle() {
+        assert_eq!(slider_fraction(-12.0, -12.0, 12.0), 0.0);
+        assert_eq!(slider_fraction(0.0, -12.0, 12.0), 0.5);
+        assert_eq!(slider_fraction(12.0, -12.0, 12.0), 1.0);
+        // Out-of-range values clamp instead of leaving the track.
+        assert_eq!(slider_fraction(-99.0, -12.0, 12.0), 0.0);
+        assert_eq!(slider_fraction(99.0, -12.0, 12.0), 1.0);
+        assert_eq!(slider_fraction(5.0, 0.0, 100.0), 0.05);
+    }
+
+    #[test]
+    fn the_fill_runs_from_zero_on_a_signed_range() {
+        assert_eq!(slider_fill(0.0, -12.0, 12.0), (0.5, 0.5));
+        assert_eq!(slider_fill(6.0, -12.0, 12.0), (0.5, 0.75));
+        assert_eq!(slider_fill(-6.0, -12.0, 12.0), (0.25, 0.5));
+        assert_eq!(slider_fill(25.0, 0.0, 100.0), (0.0, 0.25));
+    }
+
+    #[test]
+    fn pointer_and_keys_snap_and_clamp() {
+        assert_eq!(slider_value_at(0.5, -12.0, 12.0, 1.0), 0.0);
+        assert_eq!(slider_value_at(0.0, -12.0, 12.0, 1.0), -12.0);
+        assert_eq!(slider_value_at(1.0, -12.0, 12.0, 1.0), 12.0);
+        assert_eq!(slider_value_at(2.0, 0.0, 100.0, 1.0), 100.0);
+        assert_eq!(slider_stepped(0.0, 1.0, -12.0, 12.0, 1.0), 1.0);
+        assert_eq!(slider_stepped(12.0, 1.0, -12.0, 12.0, 1.0), 12.0);
+        assert_eq!(slider_stepped(-12.0, -1.0, -12.0, 12.0, 1.0), -12.0);
+        // A fractional range keeps its quarter steps and exact ends.
+        assert_eq!(slider_value_at(0.5, 1.25, 16.0, 0.25), 8.5);
+        assert_eq!(slider_value_at(1.0, 1.25, 16.0, 0.25), 16.0);
+    }
 }

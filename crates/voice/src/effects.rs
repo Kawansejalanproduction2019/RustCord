@@ -36,6 +36,11 @@ pub struct VoiceEffects {
 // to the same key as before.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 
+/// Tests that set the global preset (or assert a dry frame through a gate)
+/// serialise on this, so a preset cannot leak into a parallel test.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn encode(effects: VoiceEffects) -> u64 {
     let [a, b, c] = effects.eq;
     u64::from_le_bytes([a as u8, b as u8, c as u8, effects.pitch as u8,

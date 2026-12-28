@@ -2608,9 +2608,10 @@ impl RustCord {
                     // Rencord's BetterNsfwTag: a badge after an age-restricted channel's name.
                     let nsfw_tag = ch.is_some_and(|c| c.nsfw) && self.rencord.enabled("BetterNsfwTag").is_some();
                     // Discord's green channel timer at the right of a voice
-                    // channel's name: longest-connected participant.
+                    // channel's name: the session's age, from the
+                    // voice_start_time Discord sent (never a participant's).
                     let channel_timer = if channel_kind::is_voice(*kind) {
-                        self.store.voice_channel_elapsed_secs(*id).map(|secs| rencord::plugins::ui_plugins::call_time(secs, false))
+                        self.store.voice_channel_elapsed_secs(gid, *id).map(|secs| rencord::plugins::ui_plugins::call_time(secs, false))
                     } else { None };
                     let timer_w = channel_timer.as_ref().map_or(0.0, |t| t.len() as f32 * 7.0 + 8.0);
                     // (Where you already are, you may stay: a moderator can
@@ -2875,19 +2876,16 @@ impl RustCord {
                                 after_name = drawn.right();
                             }
                             // The worn server tag, as in chat and the member
-                            // list, then how long they have been in this
-                            // channel where their join is known (observed
-                            // live, or restored and snapshot-confirmed;
-                            // no timer otherwise). Each only
-                            // where it fits before the marks.
+                            // list, where it fits before the marks. Discord
+                            // shows no timer beside a person, so the core
+                            // list doesn't either; their elapsed time stays
+                            // internal, handed to plugins below.
                             // An external plugin with the decorate.voice
                             // permission may add its own chips and label here;
-                            // with none enabled, or when one fails, the core
-                            // chip and label below are exactly what shows. A
-                            // plugin chip repeating the worn tag stands in for
-                            // the core chip, so it is never drawn twice, and
-                            // only an explicit plugin label (or its explicit
-                            // absence) replaces the core elapsed label.
+                            // with none enabled, or when one fails, only the
+                            // core chip shows. A plugin chip repeating the
+                            // worn tag stands in for the core chip, so it is
+                            // never drawn twice.
                             let elapsed = self.store.voice_elapsed_secs(*id, uid);
                             let decoration = self.rencord.external.decorate_voice_participant(&rencord::wasm::VoiceParticipantRequest {
                                 channel_id: id.0.to_string(),
@@ -2953,7 +2951,7 @@ impl RustCord {
                                     },
                                 ),
                                 Some(rencord::wasm::LabelDecision::Hidden) => (None, t.text_muted),
-                                _ => (elapsed.map(|secs| rencord::plugins::ui_plugins::call_time(secs, false)), t.text_muted),
+                                _ => (None, t.text_muted),
                             };
                             if let Some(label) = label {
                                 let w = p.layout_no_wrap(label.clone(), FontId::monospace(11.0), label_colour).size().x;

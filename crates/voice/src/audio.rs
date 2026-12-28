@@ -561,20 +561,15 @@ fn worker(
                 CALL_INPUT_LEVEL.store(level.to_bits(), Ordering::Relaxed);
             }
             // (The mic test ignores Push to Talk: it shows what your microphone picks up.)
-            let threshold = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
-            // Push to Talk sends what the key is held for (its i16::MIN and i16::MAX stay
-            // as they are). Otherwise, with Voice Isolation, only speech opens the gate:
+            let raw = if loopback { crate::settings::send_threshold_db() } else { crate::settings::call_threshold_db() };
+            // Push to Talk / Push to Mute (i16::MIN / i16::MAX) always win. Studio
+            // (Voice Isolation off) is an open microphone: no sensitivity gate, in
+            // the mic test too. With Voice Isolation, only speech opens the gate:
             // above the input sensitivity, or above the gate's floor (-80) with
-            // automatic sensitivity.
-            let ptt = !loopback && matches!(threshold, i16::MIN | i16::MAX);
+            // automatic sensitivity. See `settings::gate_threshold_db`.
+            let ptt = !loopback && matches!(raw, i16::MIN | i16::MAX);
             let speech = if ptt { None } else { processing.isolation_speech() };
-            let threshold = if ptt {
-                threshold
-            } else if speech.is_some() && crate::settings::automatic_sensitivity() {
-                -80
-            } else {
-                threshold.saturating_add(raised.round() as i16)
-            };
+            let threshold = crate::settings::gate_threshold_db(loopback, raw, raised, speech);
             // A soundboard sound for the call (MicSoundboard) is added here: after the
             // processing and the microphone volume, so noise suppression can't take it out;
             // after "Listen to Microphone" and the meters, which are your own voice; and after
@@ -714,8 +709,11 @@ impl Listen {
 
 #[test]
 fn listen_monitor_hears_the_effect_and_reset_clears_its_delay() {
-    let _serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dry: Frame = std::array::from_fn(|i| 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin());
+    let _serial = crate::effects::TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dry: Frame =
+        std::array::from_fn(|i| 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin());
     // No effect chosen: the monitor copy is the dry frame, and the sent
     // frame is untouched either way.
     crate::effects::set_voice_effects(crate::effects::VoiceEffects::default());
@@ -732,26 +730,44 @@ fn listen_monitor_hears_the_effect_and_reset_clears_its_delay() {
     let heard = listen.frame(&dry, true).expect("listening");
     assert!(heard != dry, "monitor must not bypass the effects");
     let rms = |f: &Frame| (f.iter().map(|s| s * s).sum::<f32>() / 960.0).sqrt();
-    assert!(rms(&heard) < rms(&dry) * 0.7, "telephone band cuts the low tone: {} vs {}", rms(&heard), rms(&dry));
+    assert!(
+        rms(&heard) < rms(&dry) * 0.7,
+        "telephone band cuts the low tone: {} vs {}",
+        rms(&heard),
+        rms(&dry)
+    );
     // Full echo, then a break (mute, flush or listen off all reset): the
     // delay must not replay the loud frame into the silence after it.
-    crate::effects::set_voice_effects(crate::effects::VoiceEffects { echo: 100, ..Default::default() });
+    crate::effects::set_voice_effects(crate::effects::VoiceEffects {
+        echo: 100,
+        ..Default::default()
+    });
     // Control: without a break the echo tail really is in the delay.
     let mut control = Listen::default();
     assert!(control.frame(&[0.5; 960], true).is_some());
-    let tail = (0..10).filter_map(|_| control.frame(&[0.0; 960], true)).any(|f| f != [0.0; 960]);
+    let tail = (0..10)
+        .filter_map(|_| control.frame(&[0.0; 960], true))
+        .any(|f| f != [0.0; 960]);
     assert!(tail, "echo preset left no tail to clear");
     let mut listen = Listen::default();
     assert!(listen.frame(&[0.5; 960], true).is_some());
     listen.reset();
     for _ in 0..10 {
-        assert_eq!(listen.frame(&[0.0; 960], true), Some([0.0; 960]), "reset left words in the monitor echo delay");
+        assert_eq!(
+            listen.frame(&[0.0; 960], true),
+            Some([0.0; 960]),
+            "reset left words in the monitor echo delay"
+        );
     }
     // Same through the listen switch itself.
     assert!(listen.frame(&[0.5; 960], true).is_some());
     assert_eq!(listen.frame(&[0.5; 960], false), None);
     for _ in 0..10 {
-        assert_eq!(listen.frame(&[0.0; 960], true), Some([0.0; 960]), "listen off/on leaked the monitor echo delay");
+        assert_eq!(
+            listen.frame(&[0.0; 960], true),
+            Some([0.0; 960]),
+            "listen off/on leaked the monitor echo delay"
+        );
     }
     crate::effects::set_voice_effects(crate::effects::VoiceEffects::default());
 }
@@ -1091,7 +1107,8 @@ fn open_input_on(
     );
     Ok((stream, input_read, input_id))
 }
-pub(crate) fn input_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, &'static str> {
+pub(crate) fn input_config(device: &cpal::Device,
+) -> Result<cpal::SupportedStreamConfig, &'static str> {
     let supported: Vec<_> = device
         .supported_input_configs()
         .map_err(|_| "Microphone formats are unavailable")?
@@ -1347,7 +1364,8 @@ impl Capture {
             media_generation: 0,
             downmix: crate::mic::Downmix::new(channels, rate),
             resampler: crate::mic::Resampler::new(rate),
-            framer: Framer { frame: [0.0; 960], index: 0, output, overrun: false },
+            framer: Framer { frame: [0.0; 960], index: 0, output, overrun: false ,
+            },
         }
     }
     fn reset(&mut self) {
@@ -1606,7 +1624,8 @@ impl Playback {
             self.phase -= 1.0;
         }
         let phase = self.phase as f32;
-        let value = std::array::from_fn(|side| self.previous[side] + (self.next[side] - self.previous[side]) * phase);
+        let value = std::array::from_fn(|side| {
+            self.previous[side] + (self.next[side] - self.previous[side]) * phase});
         self.phase += self.step;
         value
     }
@@ -2025,12 +2044,14 @@ mod tests {
         let stereo = default(2, 48_000, SampleFormat::F32);
         assert_eq!(native, [default(6, 44_100, SampleFormat::F32), stereo]);
         // Formats RustCord can't play, and no format at all: Windows converts plain stereo.
-        for unplayable in [Ok(default(2, 48_000, SampleFormat::I24)), Err("Default audio format is unavailable")] {
+        for unplayable in [Ok(default(2, 48_000, SampleFormat::I24)), Err("Default audio format is unavailable"),
+        ] {
             let configs = select_output_configs(true, || unplayable, || Ok(std::iter::empty())).unwrap();
             assert_eq!(configs, [stereo]);
         }
         // A 16-channel mixer and a 384 kHz DAC, elsewhere than on Windows too.
-        for wide in [default(16, 48_000, SampleFormat::F32), default(2, 384_000, SampleFormat::F32)] {
+        for wide in [default(16, 48_000, SampleFormat::F32), default(2, 384_000, SampleFormat::F32),
+        ] {
             for native_mix in [true, false] {
                 let configs = select_output_configs(native_mix, || Ok(wide), || Ok(std::iter::empty())).unwrap();
                 assert_eq!(configs[0], wide);
@@ -2153,7 +2174,8 @@ mod cushion_tests {
             room += block;
             while room >= request {
                 room -= request;
-                playback.asked(request, start + Duration::from_secs_f64(now as f64 / f64::from(rate)));
+                playback.asked(request, start + Duration::from_secs_f64(now as f64 / f64::from(rate)),
+                );
                 playback.render(&mut data, 1, &gate);
                 heard.extend(data.iter().map(|sample| *sample > 0.1));
             }

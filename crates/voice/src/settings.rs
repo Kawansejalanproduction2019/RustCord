@@ -31,7 +31,8 @@ pub struct AudioSettings {
     pub voices: f32,
     pub streams: f32,
     /// RNNoise noise suppression on the microphone ("Voice Isolation"); off is "Studio":
-    /// the microphone as it is.
+    /// the microphone as it is, an open microphone with no sensitivity gate
+    /// ([`studio_open_mic`]).
     pub voice_isolation: bool,
     /// Echo cancellation (WebRTC's AEC3): what the speakers play is taken back out of the
     /// microphone, so the others don't hear themselves.
@@ -52,6 +53,10 @@ pub struct AudioSettings {
     /// Discord's "Stream Attenuation": how much (`0.0..=1.0`) watched Go Live audio is
     /// lowered while someone else in the call talks; `0.0` leaves it alone.
     pub stream_attenuation: f32,
+    /// Discord Attenuation: lower other applications while people talk (Windows).
+    pub app_attenuation: bool,
+    pub app_attenuation_strength: f32,
+    pub app_attenuation_when_self: bool,
 }
 impl Default for AudioSettings {
     fn default() -> Self {
@@ -70,6 +75,9 @@ impl Default for AudioSettings {
             input_sensitivity_db: f32::from(crate::audio::SEND_THRESHOLD_DB),
             automatic_sensitivity: false,
             stream_attenuation: 0.0,
+            app_attenuation: false,
+            app_attenuation_strength: 0.5,
+            app_attenuation_when_self: false,
         }
     }
 }
@@ -90,6 +98,9 @@ static ISOLATION: AtomicBool = AtomicBool::new(false);
 static ECHO_CANCELLATION: AtomicBool = AtomicBool::new(false);
 static GAIN_CONTROL: AtomicBool = AtomicBool::new(false);
 static STREAM_ATTENUATION: AtomicU32 = AtomicU32::new(0);
+static APP_ATTENUATION: AtomicBool = AtomicBool::new(false);
+static APP_ATTENUATION_STRENGTH: AtomicU32 = AtomicU32::new(0.5f32.to_bits());
+static APP_ATTENUATION_SELF: AtomicBool = AtomicBool::new(false);
 
 fn devices() -> std::sync::MutexGuard<'static, (Option<String>, Option<String>)> {
     DEVICES
@@ -109,10 +120,12 @@ pub fn set_audio_settings(settings: &AudioSettings) {
     };
     let db = if settings.microphone_boost.is_finite() { settings.microphone_boost.clamp(0.0, 24.0) } else { 0.0 };
     BOOST_GAIN.store(10.0f32.powf(db / 20.0).to_bits(), Ordering::Release);
-    INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release);
+    INPUT_GAIN.store(gain(settings.input_volume, 1.0).to_bits(), Ordering::Release,
+    );
     VOICES.store(gain(settings.voices, 1.0).to_bits(), Ordering::Release);
     STREAMS.store(gain(settings.streams, 1.0).to_bits(), Ordering::Release);
-    OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release);
+    OUTPUT_GAIN.store(gain(settings.output_volume, 2.0).to_bits(), Ordering::Release,
+    );
     ISOLATION.store(settings.voice_isolation, Ordering::Release);
     ECHO_CANCELLATION.store(settings.echo_cancellation, Ordering::Release);
     GAIN_CONTROL.store(settings.automatic_gain_control, Ordering::Release);
@@ -130,8 +143,13 @@ pub fn set_audio_settings(settings: &AudioSettings) {
         0.0
     };
     STREAM_ATTENUATION.store(attenuation.to_bits(), Ordering::Release);
+    APP_ATTENUATION.store(settings.app_attenuation, Ordering::Release);
+    let app_strength = if settings.app_attenuation_strength.is_finite() { settings.app_attenuation_strength.clamp(0.0, 1.0) } else { 0.5 };
+    APP_ATTENUATION_STRENGTH.store(app_strength.to_bits(), Ordering::Release);
+    APP_ATTENUATION_SELF.store(settings.app_attenuation_when_self, Ordering::Release);
     let mut chosen = devices();
-    let wanted = (settings.input_device.clone(), settings.output_device.clone());
+    let wanted = (settings.input_device.clone(), settings.output_device.clone(),
+    );
     if *chosen != wanted {
         *chosen = wanted;
         DEVICE_REVISION.fetch_add(1, Ordering::AcqRel);
@@ -156,18 +174,66 @@ pub fn audio_settings() -> AudioSettings {
         input_sensitivity_db: f32::from(send_threshold_db()),
         automatic_sensitivity: AUTO_SENSITIVITY.load(Ordering::Acquire),
         stream_attenuation: stream_attenuation(),
+        app_attenuation: APP_ATTENUATION.load(Ordering::Acquire),
+        app_attenuation_strength: f32::from_bits(APP_ATTENUATION_STRENGTH.load(Ordering::Acquire)),
+        app_attenuation_when_self: APP_ATTENUATION_SELF.load(Ordering::Acquire),
     }
 }
 
 /// How much watched streams are lowered while others talk (`0.0..=1.0`).
+pub(crate) fn app_attenuation() -> crate::attenuation::Config {
+    crate::attenuation::Config {
+        enabled: APP_ATTENUATION.load(Ordering::Acquire),
+        strength: f32::from_bits(APP_ATTENUATION_STRENGTH.load(Ordering::Acquire)),
+        duck_when_self_talks: APP_ATTENUATION_SELF.load(Ordering::Acquire),
+    }
+}
+
 pub(crate) fn stream_attenuation() -> f32 {
     f32::from_bits(STREAM_ATTENUATION.load(Ordering::Acquire))
 }
 
 /// Automatic input sensitivity in effect: chosen, and Voice Isolation's RNNoise running
 /// to detect speech.
+/// Without Voice Isolation it never turns RNNoise on by itself.
 pub(crate) fn automatic_sensitivity() -> bool {
     AUTO_SENSITIVITY.load(Ordering::Acquire) && ISOLATION.load(Ordering::Acquire)
+}
+
+/// Studio (Voice Isolation off) is an open microphone, as in Discord: the input
+/// sensitivity gate is bypassed and everything is sent, in a call and in the mic
+/// test alike. The settings page disables the sensitivity slider while this holds.
+pub fn studio_open_mic() -> bool {
+    !ISOLATION.load(Ordering::Acquire)
+}
+
+/// The send gate's threshold for one frame. `raw` is [`call_threshold_db`] in a call
+/// (Push to Talk / Push to Mute already folded in) or [`send_threshold_db`] in the
+/// mic test (`loopback`, which ignores Push to Talk). Push to Talk held or let go
+/// and Push to Mute (`i16::MIN` / `i16::MAX`) always win. Otherwise Studio sends
+/// everything: `i16::MIN` is the gate's open level (the soundboard mix takes an
+/// `i16`, so this is its `None`); only digital silence below -80 dBFS still drops
+/// out after the gate's hold, which the other side hears as silence either way.
+/// With Voice Isolation, automatic sensitivity opens on speech alone (-80), and
+/// manual sensitivity is discounted by the gain control's `raised` dB so it keeps
+/// meaning the microphone's own level.
+pub(crate) fn gate_threshold_db(
+    loopback: bool,
+    raw: i16,
+    raised: f32,
+    speech: Option<bool>,
+) -> i16 {
+    if !loopback && matches!(raw, i16::MIN | i16::MAX) {
+        return raw;
+    }
+    if studio_open_mic() {
+        return i16::MIN;
+    }
+    if speech.is_some() && automatic_sensitivity() {
+        -80
+    } else {
+        raw.saturating_add(raised.round() as i16)
+    }
 }
 
 /// "Video Hardware Acceleration" (on unless turned off).
@@ -233,6 +299,7 @@ pub(crate) fn cameras_enabled() -> bool {
 
 /// Push to Talk: 0 = off (voice activity), 1 = on and the key is up, 2 = held.
 static PUSH_TO_TALK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// Push to Mute's key is held: nothing is sent, in either input mode.
 static PUSH_TO_MUTE: AtomicBool = AtomicBool::new(false);
 
@@ -324,6 +391,9 @@ pub(crate) struct Processing {
     speech: Option<bool>,
     /// Frames left in which a key strike's ringing can't count as a voice.
     transient: u8,
+/// The gain cap while the far end is playing, and the last gain applied.
+    gain_cap: Option<f32>,
+    raised: f32,
 }
 impl Processing {
     /// 20 ms the speakers played: the echo canceller's reference (ignored while it is off).
@@ -346,13 +416,27 @@ impl Processing {
         } else {
             self.echo = None;
         }
-        // Before noise suppression, which handles soft speech badly.
+        // Before noise suppression, which handles soft speech badly. While the far
+        // end is playing, the gain may rise only a little past where it was: the
+        // canceller ducks your voice then, and learning the ducked level inflates
+        // the gain, so voice and room blast out when the far end stops (`agc.rs`).
+        let gain_cap = if self
+            .echo
+            .as_ref()
+            .is_some_and(|echo| echo.reference_recent())
+        {
+            Some(*self.gain_cap.get_or_insert(self.raised + 3.0))
+        } else {
+            self.gain_cap = None;
+            None
+        };
         let raised = if GAIN_CONTROL.load(Ordering::Acquire) {
-            self.agc.get_or_insert_default().apply(frame)
+            self.agc.get_or_insert_default().apply(frame, gain_cap)
         } else {
             self.agc = None;
             0.0
         };
+        self.raised = raised;
         if ISOLATION.load(Ordering::Acquire) {
             const HOP: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
             let denoiser = self
@@ -373,11 +457,11 @@ impl Processing {
                 // (Its voice activity estimate comes with the denoising, at no extra cost.)
                 speech = speech.max(denoiser.process_frame(&mut output, &input));
                 for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
-                    *sample = if denoised.is_finite() {
-                        (denoised / 32_768.0).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    // RNNoise overshoots past the gain control's -1 dBFS ceiling by
+                    // about 1 dB; a soft knee rolls those peaks off instead of
+                    // hard-clipping them at full scale (the crackle), and takes
+                    // non-finite output to silence.
+                    *sample = crate::limiter::soft(denoised / 32_768.0);
                 }
             }
             // A voice is pitched, mostly below 2 kHz, and not a sudden broadband click. Only
@@ -460,7 +544,8 @@ fn rumble(signal: &[f32; 80]) -> bool {
     use std::f32::consts::TAU;
     let offset = signal.iter().sum::<f32>() / 80.0;
     // A Hann window, so that a loud 100 Hz doesn't spill over into the rest.
-    let windowed: [f32; 80] = std::array::from_fn(|i| (signal[i] - offset) * (0.5 - 0.5 * (TAU * (i as f32 + 0.5) / 80.0).cos()));
+    let windowed: [f32; 80] = std::array::from_fn(|i| {
+        (signal[i] - offset) * (0.5 - 0.5 * (TAU * (i as f32 + 0.5) / 80.0).cos())});
     // The energy at 0, 50, 100 and 150 Hz. All but 0 Hz have a mirror image above 2 kHz that
     // the energy of the whole frame includes (Parseval), so they count double.
     let below: f32 = (0..4u8)
@@ -635,6 +720,7 @@ mod tests {
             input_sensitivity_db: -200.0,
             automatic_sensitivity: true,
             stream_attenuation: 7.0,
+            ..Default::default()
         });
         let now = audio_settings();
         assert!((now.microphone_boost - 24.0).abs() < 0.001);
@@ -685,13 +771,16 @@ mod tests {
     #[test]
     fn isolation_rejects_clicks_and_breaths_above_manual_sensitivity() {
         let _serial = test_serial();
-        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _effects_serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ISOLATION.store(true, Ordering::Release);
         GAIN_CONTROL.store(true, Ordering::Release);
         for (clicks, filtered) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut sample = noise(clicks, filtered);
             let mut processing = Processing::default();
-            let mut gates = [crate::activity::InputGate::default(), crate::activity::InputGate::default()];
+            let mut gates = [crate::activity::InputGate::default(), crate::activity::InputGate::default(),
+            ];
             let mut energy = [0.0f32; 2];
             for n in 0..150 {
                 let mut frame = std::array::from_fn(|i| sample(n * 960 + i));
@@ -715,7 +804,9 @@ mod tests {
     #[test]
     fn isolation_keeps_noise_onset_before_a_voiced_harmonic() {
         let _serial = test_serial();
-        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _effects_serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         ISOLATION.store(true, Ordering::Release);
         let mut processing = Processing::default();
         let mut gate = crate::activity::InputGate::default();
@@ -897,7 +988,8 @@ mod tests {
         ISOLATION.store(true, Ordering::Release);
         let mut processing = Processing::default();
         // A tone over noise, fresh each frame (silence would take RNNoise's shortcut).
-        let input: Frame = std::array::from_fn(|i| (i as f32 * 0.05).sin() * 0.2 + ((i * 7919) % 200) as f32 / 4000.0);
+        let input: Frame = std::array::from_fn(|i| {
+            (i as f32 * 0.05).sin() * 0.2 + ((i * 7919) % 200) as f32 / 4000.0});
         let frames = 500; // 10 s of audio
         let start = std::time::Instant::now();
         for _ in 0..frames {
@@ -921,7 +1013,8 @@ mod tests {
         let frames: Vec<(Frame, Frame)> = (0..far.len() / 960)
             .map(|k| {
                 let range = k * 960..(k + 1) * 960;
-                (far[range.clone()].try_into().unwrap(), echo[range].try_into().unwrap())
+                (far[range.clone()].try_into().unwrap(), echo[range].try_into().unwrap(),
+                )
             })
             .collect();
         let start = std::time::Instant::now();
@@ -933,5 +1026,59 @@ mod tests {
         let per_frame = start.elapsed() / frames.len() as u32;
         ECHO_CANCELLATION.store(false, Ordering::Release);
         println!("Echo cancellation: {per_frame:?} per 20 ms frame = {:.2}% of one core", per_frame.as_secs_f64() / 0.02 * 100.0);
+    }
+#[test]
+    fn studio_is_an_open_microphone_and_push_to_talk_still_wins() {
+        let _serial = test_serial();
+        // Studio, automatic sensitivity chosen: it must not turn RNNoise on, and
+        // the gate is bypassed in a call and in the mic test alike.
+        set_audio_settings(&AudioSettings {
+            voice_isolation: false,
+            automatic_sensitivity: true,
+            input_sensitivity_db: -30.0,
+            ..Default::default()
+        }
+);
+        assert!(studio_open_mic() && !automatic_sensitivity());
+        let mut processing = Processing::default();
+        let mut frame = [0.001; 960];
+        processing.apply(&mut frame);
+        assert!(processing.denoiser.is_none() && processing.isolation_speech().is_none());
+        assert_eq!(
+            gate_threshold_db(false, -30, 0.0, None),
+            i16::MIN,
+            "call: open"
+        );
+        assert_eq!(
+            gate_threshold_db(true, -30, 0.0, None),
+            i16::MIN,
+            "mic test: open"
+        );
+        // Push to Talk and Push to Mute win over Studio.
+        assert_eq!(gate_threshold_db(false, i16::MIN, 0.0, None), i16::MIN);
+        assert_eq!(gate_threshold_db(false, i16::MAX, 0.0, None), i16::MAX);
+        // Voice Isolation: automatic sensitivity opens on speech alone; manual
+        // sensitivity is discounted by the gain control's raise.
+        set_audio_settings(&AudioSettings {
+            voice_isolation: true,
+            automatic_sensitivity: true,
+            input_sensitivity_db: -30.0,
+            ..Default::default()
+        });
+        assert!(!studio_open_mic() && automatic_sensitivity());
+        assert_eq!(gate_threshold_db(false, -30, 12.0, Some(true)), -80);
+        assert_eq!(gate_threshold_db(true, -30, 12.0, Some(true)), -80);
+        set_audio_settings(&AudioSettings {
+            voice_isolation: true,
+            automatic_sensitivity: false,
+            input_sensitivity_db: -30.0,
+            ..Default::default()
+        });
+        assert_eq!(gate_threshold_db(false, -30, 12.0, Some(true)), -18);
+        assert_eq!(
+            gate_threshold_db(false, i16::MAX, 12.0, Some(true)),
+            i16::MAX
+        );
+        set_audio_settings(&AudioSettings::default());
     }
 }

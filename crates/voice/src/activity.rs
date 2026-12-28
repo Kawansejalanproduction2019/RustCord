@@ -105,7 +105,8 @@ impl InputGate {
             self.lead = lead;
         }
         self.kept = 0;
-        ramp(&mut self.gain, frame, if open { 1.0 / 240.0 } else { -1.0 / 240.0 });
+        ramp(&mut self.gain, frame, if open { 1.0 / 240.0 } else { -1.0 / 240.0 },
+        );
         // Never put closed-gate speech into an echo or pitch delay. Apply
         // the same effects to the lead-in, before adding soundboard audio.
         self.effects.apply(&mut self.previous[KEPT - self.lead..], frame);
@@ -147,7 +148,9 @@ mod tests {
     // Device-free part of Serein's `audio::debug_processing_check`.
     #[test]
     fn energy_gate_opens_ramps_and_releases_after_200ms() {
-        let _serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut gate = InputGate::default();
         let mut quiet = [0.0001; 960];
         assert!(!gate.apply(&mut quiet, Some(-55), None) && quiet == [0.0; 960]);
@@ -168,7 +171,9 @@ mod tests {
 
     #[test]
     fn isolation_opens_on_a_voice_with_its_start_and_holds_through_the_pause() {
-        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _effects_serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut gate = InputGate::default();
         // Loud, but not speech (a key strike, a breath): it stays home.
         assert!(!gate.apply(&mut [0.1; 960], Some(-55), Some(false)));
@@ -199,7 +204,9 @@ mod tests {
 
     #[test]
     fn opening_sends_the_word_start_first() {
-        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _effects_serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut gate = InputGate::default();
         let mut onset = [0.0005; 960]; // -66 dBFS: below the gate, but part of the word.
         assert!(!gate.apply(&mut [0.0001; 960], Some(-55), None));
@@ -228,7 +235,9 @@ mod tests {
 
     #[test]
     fn push_to_mute_closes_at_once_and_keeps_nothing() {
-        let _effects_serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _effects_serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Talking in voice activity, then Push to Mute (i16::MAX): the very
         // next frame is silent, with no 200 ms hold and no fade.
         let mut gate = InputGate::default();
@@ -252,7 +261,9 @@ mod tests {
 
     #[test]
     fn automatic_sensitivity_still_applies_voice_effects() {
-        let _serial = crate::effects::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Telephone preset: a 100 Hz tone sits under its band, so the sent
         // frame must come out changed and quieter, not dry.
         crate::effects::set_voice_effects(crate::effects::VoiceEffects {
@@ -261,19 +272,29 @@ mod tests {
             ..Default::default()
         });
         let mut gate = InputGate::default();
-        let dry: [f32; 960] = std::array::from_fn(|i| 0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin());
+        let dry: [f32; 960] = std::array::from_fn(|i| {
+            0.5 * (std::f32::consts::TAU * 100.0 * i as f32 / 48_000.0).sin()
+        });
         let mut frame = dry;
         assert!(gate.apply(&mut frame, None, None));
         assert!(frame != dry, "threshold None must not bypass the effects");
         let rms = |f: &[f32; 960]| (f.iter().map(|s| s * s).sum::<f32>() / 960.0).sqrt();
-        assert!(rms(&frame) < rms(&dry) * 0.7, "telephone band cuts the low tone: {} vs {}", rms(&frame), rms(&dry));
+        assert!(
+            rms(&frame) < rms(&dry) * 0.7,
+            "telephone band cuts the low tone: {} vs {}",
+            rms(&frame),
+            rms(&dry)
+        );
         // Exactly once per frame: the next frame continues the same filter
         // state instead of restarting or double-processing the lead-in.
         assert!(gate.take_lead().is_empty());
         // Closed gate (Push to Mute) stays silent and keeps nothing: with a
         // full echo preset, speech said while closed must not leak into the
         // delay and come out on the next open frames.
-        crate::effects::set_voice_effects(crate::effects::VoiceEffects { echo: 100, ..Default::default() });
+        crate::effects::set_voice_effects(crate::effects::VoiceEffects {
+            echo: 100,
+            ..Default::default()
+        });
         let mut gate = InputGate::default();
         let mut cough = [0.5; 960];
         assert!(!gate.apply(&mut cough, Some(i16::MAX), None));
@@ -281,7 +302,10 @@ mod tests {
         for _ in 0..10 {
             let mut silence = [0.0; 960];
             assert!(gate.apply(&mut silence, None, None));
-            assert_eq!(silence, [0.0; 960], "closed-gate speech leaked into the echo delay");
+            assert_eq!(
+                silence, [0.0; 960],
+                "closed-gate speech leaked into the echo delay"
+            );
         }
         crate::effects::set_voice_effects(crate::effects::VoiceEffects::default());
     }
@@ -294,5 +318,23 @@ mod tests {
         assert_eq!(hold(f32::NAN, 1), 0);
         assert_eq!(hold_at(loud, 0, -55), 10);
         assert_eq!(hold_at(960.0 * 1e-7, 3, -55), 2);
+    }
+#[test]
+    fn studio_open_microphone_sends_quiet_sound_and_mute_still_wins() {
+        let _serial = crate::effects::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Studio's open level (i16::MIN, the gate's None equivalent): a quiet
+        // room at -70 dBFS, far below any sensitivity setting, goes out whole.
+        let mut gate = InputGate::default();
+        for _ in 0..20 {
+            let mut quiet = [0.000_3; 960];
+            assert!(gate.apply(&mut quiet, Some(i16::MIN), None));
+            assert_eq!(quiet[959], 0.000_3);
+        }
+// Push to Mute (i16::MAX) still closes at once over the open microphone.
+        let mut cough = [0.1; 960];
+        assert!(!gate.apply(&mut cough, Some(i16::MAX), None));
+        assert_eq!(cough, [0.0; 960]);
     }
 }

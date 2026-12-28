@@ -1,0 +1,21 @@
+[package]
+name = "voice-tags"
+version = "0.1.0"
+edition = "2021"
+description = "RustCord external plugin: server tag and elapsed time in the voice list (plugin API v2)."
+license = "PolyForm-Noncommercial-1.0.0"
+
+# A standalone crate, built for wasm32 and imported into RustCord as a
+# folder holding manifest.json and plugin.wasm. It is not part of the
+# RustCord workspace and is never compiled into the client.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

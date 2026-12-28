@@ -88,6 +88,13 @@ enum Act {
     OutputVolume(f32, bool),
     ToggleDeafen,
     ListenToMic,
+    /// Input Mode from the panel: Push to Talk on (true) or voice activity.
+    PushToTalk(bool),
+    /// A Push to Talk / Push to Mute shortcut recorded in the panel.
+    PushToTalkKey(u32),
+    PushToMuteKey(u32),
+    /// Push to Talk's release delay slider (milliseconds, let go).
+    ReleaseDelay(f32, bool),
     Sensitivity(f32, bool),
     Settings,
     Invite,
@@ -238,6 +245,64 @@ fn check_row_sub(ui: &mut Ui, t: &Theme, label: &str, sub: &str, checked: bool) 
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// "Push to Talk Shortcut" over the key it is on: a held shortcut's row in
+/// the input panel. Clicking it records the next key (or extra mouse
+/// button) pressed, as in Settings; clicking again, or Escape, cancels.
+/// `sub` replaces the key's name while it is not recording (why Push to
+/// Mute is off, say). Returns the key recorded this frame, if any.
+fn shortcut_row(ui: &mut Ui, t: &Theme, label: &str, key: u32, sub: Option<&str>, hint: &str, rec_id: egui::Id) -> Option<u32> {
+    let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
+    // Two lines, like the device rows: the label over the key it is on.
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+    let fg = row_bg(ui, t, row, resp.hovered() || recording);
+    ui.painter_at(row.with_max_x(row.right() - 8.0)).text(pos2(row.left() + 8.0, row.top() + 17.0), Align2::LEFT_CENTER, crate::i18n::tr(label), label_font(), fg);
+    let value = if recording {
+        crate::i18n::tr("Press a key…").to_string()
+    } else if let Some(sub) = sub {
+        crate::i18n::tr(sub).to_string()
+    } else if key == 0 {
+        crate::i18n::tr("No keybind set").to_string()
+    } else {
+        crate::hotkey::name(key)
+    };
+    let colour = if recording { t.accent } else { t.text_muted };
+    ui.painter_at(row.with_max_x(row.right() - 8.0)).text(pos2(row.left() + 8.0, row.top() + 35.0), Align2::LEFT_CENTER, value, FontId::proportional(12.0), colour);
+    if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(crate::i18n::tr(hint)).clicked() {
+        ui.data_mut(|d| {
+            d.insert_temp(rec_id, !recording);
+            d.remove::<crate::hotkey::Before>(rec_id);
+        });
+        return None;
+    }
+    if !recording {
+        return None;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(30));
+    let mut before = ui.data(|d| d.get_temp::<crate::hotkey::Before>(rec_id)).unwrap_or_default();
+    let pressed = crate::hotkey::any_pressed(&mut before).filter(|vk| *vk != 0x1b);
+    ui.data_mut(|d| d.insert_temp(rec_id, before));
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        ui.data_mut(|d| d.insert_temp(rec_id, false));
+        None
+    } else if let Some(vk) = pressed {
+        ui.data_mut(|d| d.insert_temp(rec_id, false));
+        Some(vk)
+    } else {
+        None
+    }
+}
+
+/// The input panel's shortcut recording state, cleared when the panel closes
+/// so it does not reopen still listening for a key.
+fn clear_shortcut_recording(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        for name in ["vm_ptt_recording", "vm_ptm_recording"] {
+            d.remove::<bool>(egui::Id::new(name));
+            d.remove::<crate::hotkey::Before>(egui::Id::new(name));
+        }
+    });
+}
+
 /// A row with Discord's radio on the right.
 fn radio_row(ui: &mut Ui, t: &Theme, label: &str, selected: bool) -> egui::Response {
     radio_row_sub(ui, t, label, "", selected)
@@ -367,7 +432,10 @@ impl RustCord {
         }
         let frame = self.ctx.cumulative_pass_nr();
         self.voice_ui.menu = match self.voice_ui.menu {
-            Some(m) if m.kind == kind => None,
+            Some(m) if m.kind == kind => {
+                clear_shortcut_recording(&self.ctx);
+                None
+            }
             _ => Some(VoiceMenu { kind, anchor, opened: frame, sub: None }),
         };
     }
@@ -425,6 +493,14 @@ impl RustCord {
         let iso = self.voice_ui.prefs.voice_isolation;
         let custom = self.voice_ui.prefs.custom_profile;
         let listen = self.voice_ui.prefs.listen_to_mic;
+        let ptt_on = self.voice_ui.prefs.push_to_talk;
+        let ptt_key = self.voice_ui.prefs.ptt_key;
+        let ptm_key = self.voice_ui.prefs.push_to_mute_key;
+        let ptm_off_same_key = ptm_key != 0 && self.voice_ui.prefs.push_to_mute().is_none();
+        let mut release_ms = crate::hotkey::clamp_release_delay_ms(self.voice_ui.prefs.ptt_release_delay_ms) as f32;
+        let recording_shortcut = ["vm_ptt_recording", "vm_ptm_recording"]
+            .iter()
+            .any(|name| ctx.data(|d| d.get_temp::<bool>(egui::Id::new(name)).unwrap_or(false)));
         let sens = self.voice_ui.prefs.input_sensitivity.clamp(-70.0, 0.0);
         let (auto_sens, meter_mark) = (self.voice_ui.prefs.auto_sensitivity_on(), self.voice_ui.prefs.meter_mark());
         let mut in_vol = self.voice_ui.prefs.input_volume;
@@ -618,6 +694,43 @@ impl RustCord {
                                 }
                                 if r.clicked() {
                                     acts.push(Act::ListenToMic);
+                                }
+                                // Input Mode, without opening Voice Settings: Push to Talk
+                                // instead of voice activity, its shortcut and release delay,
+                                // and Push to Mute's shortcut.
+                                let hint = if ptt_on && ptt_key == 0 {
+                                    "Until a shortcut is set, RustCord keeps sending while you speak."
+                                } else {
+                                    "Send your microphone only while the shortcut is held, in any app."
+                                };
+                                let r = check_row(ui, &t, "Push to Talk", ptt_on).on_hover_text(crate::i18n::tr(hint));
+                                if r.hovered() {
+                                    clear_sub = true;
+                                }
+                                if r.clicked() {
+                                    acts.push(Act::PushToTalk(!ptt_on));
+                                }
+                                if ptt_on {
+                                    if let Some(vk) = shortcut_row(ui, &t, "Push to Talk Shortcut", ptt_key, None, "Click, then press a key or an extra mouse button.", egui::Id::new("vm_ptt_recording")) {
+                                        acts.push(Act::PushToTalkKey(vk));
+                                    }
+                                    let (changed, done) = slider_row_fmt(
+                                        ui,
+                                        &t,
+                                        egui::Id::new("vm_ptt_release"),
+                                        "Release Delay",
+                                        &mut release_ms,
+                                        crate::hotkey::RELEASE_DELAY_MAX_MS as f32,
+                                        |v| format!("{v:.0} ms"),
+                                    );
+                                    if changed || done {
+                                        acts.push(Act::ReleaseDelay(release_ms, done));
+                                    }
+                                }
+                                let sub = ptm_off_same_key.then_some("Off: same key as Push to Talk");
+                                let r = shortcut_row(ui, &t, "Push to Mute Shortcut", ptm_key, sub, "Send nothing while this shortcut is held, in either input mode. Click, then press a key or an extra mouse button.", egui::Id::new("vm_ptm_recording"));
+                                if let Some(vk) = r {
+                                    acts.push(Act::PushToMuteKey(vk));
                                 }
                             }
                             let r = item_row(ui, &t, Some(icon::SETTINGS), "Voice Settings", false);
@@ -971,7 +1084,9 @@ impl RustCord {
         // Click elsewhere (not on the button that opened it) or Escape closes it.
         let inside = |p: egui::Pos2| main_rect.contains(p) || sub_rect.is_some_and(|r| r.contains(p)) || menu.anchor.contains(p);
         let outside = frame > menu.opened && ctx.input(|i| (i.pointer.any_pressed()) && i.pointer.interact_pos().is_some_and(|p| !inside(p)));
-        let mut close = outside || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Escape while a shortcut is being recorded cancels the recording
+        // (shortcut_row), not the panel.
+        let mut close = outside || (!recording_shortcut && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
         if let Some(m) = self.voice_ui.menu.as_mut() {
             m.sub = sub_state;
         }
@@ -1028,6 +1143,26 @@ impl RustCord {
                 Act::ListenToMic => {
                     self.voice_ui.prefs.listen_to_mic = !self.voice_ui.prefs.listen_to_mic;
                     self.voice_ui.changed();
+                }
+                Act::PushToTalk(on) => {
+                    self.voice_ui.prefs.push_to_talk = on;
+                    self.voice_ui.changed();
+                }
+                Act::PushToTalkKey(vk) => {
+                    self.voice_ui.prefs.ptt_key = vk;
+                    self.voice_ui.changed();
+                }
+                Act::PushToMuteKey(vk) => {
+                    self.voice_ui.prefs.push_to_mute_key = vk;
+                    self.voice_ui.changed();
+                }
+                Act::ReleaseDelay(ms, done) => {
+                    self.voice_ui.prefs.ptt_release_delay_ms = crate::hotkey::clamp_release_delay_ms(ms.round().max(0.0) as u32);
+                    if done {
+                        self.voice_ui.changed();
+                    } else {
+                        self.voice_ui.apply();
+                    }
                 }
                 Act::Settings => {
                     self.settings_tab = SettingsTab::VoiceVideo;
@@ -1184,6 +1319,7 @@ impl RustCord {
         }
         if close {
             self.voice_ui.menu = None;
+            clear_shortcut_recording(ctx);
         }
     }
 }

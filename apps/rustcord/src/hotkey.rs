@@ -1,14 +1,14 @@
 //! Keys read system-wide (also while RustCord isn't the focused window):
-//! Push-to-Talk's shortcut, the Toggle Mute / Toggle Deafen / Toggle
-//! Screen Share / Toggle Streamer Mode keybinds, and the game overlay's
-//! Toggle Overlay Lock while the overlay is over a game.
+//! Push-to-Talk's and Push-to-Mute's shortcuts, the Toggle Mute / Toggle
+//! Deafen / Toggle Screen Share / Toggle Streamer Mode keybinds, and the
+//! game overlay's Toggle Overlay Lock while the overlay is over a game.
 //! Windows only; elsewhere nothing is ever pressed.
 //!
 //! One small thread looks at the keys (GetAsyncKeyState, which only reads
 //! them: every app still gets them, as with Discord's keybinds). While Push
-//! to Talk is on it looks every 8 ms and tells the voice engine whether to
-//! send; with only shortcuts to watch, every 20 ms. With nothing to watch,
-//! it is parked until something is set.
+//! to Talk or Push to Mute is on it looks every 8 ms and tells the voice
+//! engine whether to send; with only shortcuts to watch, every 20 ms. With
+//! nothing to watch, it is parked until something is set.
 
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -16,6 +16,56 @@ use std::time::{Duration, Instant};
 
 /// The Push-to-Talk key (a Windows virtual-key code); 0 = voice activity.
 static PTT_KEY: AtomicU32 = AtomicU32::new(0);
+/// How long Push to Talk keeps sending after its key is let go, in
+/// milliseconds (the release delay; see [`clamp_release_delay_ms`]).
+static PTT_RELEASE_MS: AtomicU32 = AtomicU32::new(RELEASE_DELAY_DEFAULT_MS);
+/// The Push-to-Mute key (a Windows virtual-key code); 0 = not set. While it
+/// is held nothing is sent, in either input mode.
+static PTM_KEY: AtomicU32 = AtomicU32::new(0);
+
+/// The release delay a fresh install starts with. It matches how long the
+/// microphone used to stay open after letting go (the voice gate's own
+/// 200 ms hold), so turning Push to Talk on feels as it did before the
+/// delay could be set.
+pub const RELEASE_DELAY_DEFAULT_MS: u32 = 200;
+/// The longest release delay the settings offer.
+pub const RELEASE_DELAY_MAX_MS: u32 = 2000;
+
+/// A release delay from the settings file or a slider, kept in range.
+pub fn clamp_release_delay_ms(ms: u32) -> u32 {
+    ms.min(RELEASE_DELAY_MAX_MS)
+}
+
+/// What the microphone may do right now, as the key thread decides it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SendGate {
+    /// Voice activity: the input sensitivity decides.
+    VoiceActivity,
+    /// Send everything (Push to Talk held, or let go within the delay).
+    Open,
+    /// Send nothing (Push to Talk let go, or Push to Mute held).
+    Closed,
+}
+
+/// The send gate from the input mode and the keys. `since_release` is how
+/// long ago the Push-to-Talk key was let go after being held (`None` while
+/// it is held, or before it was ever held): the gate stays open until the
+/// release delay has passed, so a word's ending is not cut off. Push to
+/// Mute closes the gate at once, in either mode, and letting it go inside
+/// the delay opens the gate again for what is left of the delay.
+pub fn send_gate(push_to_talk: bool, ptt_down: bool, push_to_mute_down: bool, since_release: Option<Duration>, release_delay: Duration) -> SendGate {
+    if push_to_mute_down {
+        return SendGate::Closed;
+    }
+    if !push_to_talk {
+        return SendGate::VoiceActivity;
+    }
+    if ptt_down || since_release.is_some_and(|since| since < release_delay) {
+        SendGate::Open
+    } else {
+        SendGate::Closed
+    }
+}
 /// Held while the input mode changes, and while the key thread tells the
 /// voice engine to send or not: so a send can't land after the switch back
 /// to voice activity.
@@ -172,10 +222,8 @@ fn held_modifiers() -> u32 {
     0
 }
 
-/// How long you keep sending after letting go (Discord's default release delay).
-const RELEASE_MS: u64 = 20;
-/// How often the keys are looked at: with Push to Talk on, and with only a
-/// toggle keybind set (a key press lasts far longer).
+/// How often the keys are looked at: with Push to Talk or Push to Mute on,
+/// and with only a toggle keybind set (a key press lasts far longer).
 const PTT_POLL: Duration = Duration::from_millis(8);
 const TOGGLE_POLL: Duration = Duration::from_millis(20);
 
@@ -377,12 +425,17 @@ pub fn is_push_to_talk(vk: u32) -> bool {
     vk != 0 && PTT_KEY.load(Ordering::Acquire) == vk
 }
 
-/// Whether `vk` is the Push-to-Talk key or part of a toggle keybind (its key
-/// with any modifiers, or a mouse button held with it), so RustCord leaves
-/// its own use of it alone.
+/// Whether `vk` is the Push-to-Mute key right now.
+pub fn is_push_to_mute(vk: u32) -> bool {
+    vk != 0 && PTM_KEY.load(Ordering::Acquire) == vk
+}
+
+/// Whether `vk` is the Push-to-Talk or Push-to-Mute key, or part of a toggle
+/// keybind (its key with any modifiers, or a mouse button held with it), so
+/// RustCord leaves its own use of it alone.
 pub fn is_bound(vk: u32) -> bool {
     let part_of = |v: u32| v != 0 && combo_uses((v & 0xffff, v >> 16), vk);
-    is_push_to_talk(vk) || TOGGLE_KEYS.iter().any(|slot| part_of(slot.load(Ordering::Acquire)))
+    is_push_to_talk(vk) || is_push_to_mute(vk) || TOGGLE_KEYS.iter().any(|slot| part_of(slot.load(Ordering::Acquire)))
 }
 
 /// The side mouse buttons' codes: Mouse 4 (back) and Mouse 5 (forward).
@@ -445,9 +498,11 @@ pub fn name(vk: u32) -> String {
 }
 
 /// Voice & Video → Input Mode: `Some(key)` sends your microphone only while
-/// that key is held; `None` goes back to voice activity.
-pub fn set_push_to_talk(key: Option<u32>) {
+/// that key is held, and for `release_delay_ms` after it is let go; `None`
+/// goes back to voice activity.
+pub fn set_push_to_talk(key: Option<u32>, release_delay_ms: u32) {
     let key = key.filter(|k| *k != 0);
+    PTT_RELEASE_MS.store(clamp_release_delay_ms(release_delay_ms), Ordering::Release);
     let _mode = PTT_MODE.lock().unwrap_or_else(|e| e.into_inner());
     let before = PTT_KEY.swap(key.unwrap_or(0), Ordering::AcqRel);
     if key.is_none() {
@@ -458,6 +513,19 @@ pub fn set_push_to_talk(key: Option<u32>) {
     // held key must stay held, and the thread is already looking.)
     if before == 0 {
         voice::set_push_to_talk(Some(false));
+        wake_watcher();
+    }
+}
+
+/// Push to Mute: `Some(key)` sends nothing while that key is held, in either
+/// input mode; `None` turns it off.
+pub fn set_push_to_mute(key: Option<u32>) {
+    let key = key.filter(|k| *k != 0);
+    let _mode = PTT_MODE.lock().unwrap_or_else(|e| e.into_inner());
+    PTM_KEY.store(key.unwrap_or(0), Ordering::Release);
+    if key.is_none() {
+        voice::set_push_to_mute(false);
+    } else {
         wake_watcher();
     }
 }
@@ -476,11 +544,20 @@ fn wake_watcher() {
     }
 }
 
-/// The key thread: Push to Talk's key held or not, and toggle keybinds
-/// pressed. A toggle counts once per press, when its key goes down while
-/// exactly its modifiers are held (holding it doesn't repeat).
+/// The key thread: the send gate ([`send_gate`]) from Push to Talk's and
+/// Push to Mute's keys, and toggle keybinds pressed. A toggle counts once
+/// per press, when its key goes down while exactly its modifiers are held
+/// (holding it doesn't repeat).
 fn watch() {
+    // When the Push-to-Talk key was let go after being held (the release
+    // delay runs from there), the key it was, and whether it was down at
+    // the last look.
     let mut released_at: Option<Instant> = None;
+    let mut seen_ptt = 0;
+    let mut ptt_was_down = false;
+    // The gate last handed to the voice engine, and whether Push to Talk
+    // was sending then (for its activate / deactivate sounds).
+    let mut gate: Option<SendGate> = None;
     let mut sending = false;
     // The shortcuts' keys between looks, and the shortcuts they were looked
     // at with.
@@ -488,6 +565,7 @@ fn watch() {
     let mut seen = [None; 5];
     loop {
         let ptt = PTT_KEY.load(Ordering::Acquire);
+        let ptm = PTM_KEY.load(Ordering::Acquire);
         let keys = watched_keys();
         // A shortcut just set (or changed) counts only once its key has been
         // let go: recording it ends while the key is still held.
@@ -498,35 +576,73 @@ fn watch() {
                 held.alone &= !bit;
             }
         }
-        if ptt == 0 && sending {
-            // Push to Talk switched off while its key was held.
-            sending = false;
-            push_edge(false);
+        if ptt != seen_ptt {
+            // Another Push-to-Talk key (or voice activity): no release
+            // delay is running for a key that was never held.
+            seen_ptt = ptt;
+            released_at = None;
+            ptt_was_down = false;
         }
-        if ptt == 0 && keys.iter().all(|(_, combo)| combo.is_none()) {
+        if ptt == 0 && ptm == 0 && keys.iter().all(|(_, combo)| combo.is_none()) {
             (released_at, held) = (None, Held::default());
-            // (Unparked by set_push_to_talk / set_toggle_keys /
-            // set_overlay_lock_key; a wake-up with nothing set parks again.)
+            ptt_was_down = false;
+            if gate != Some(SendGate::VoiceActivity) {
+                gate = Some(SendGate::VoiceActivity);
+                voice::set_push_to_talk(None);
+                voice::set_push_to_mute(false);
+                if sending {
+                    // Push to Talk switched off while its key was held.
+                    sending = false;
+                    push_edge(false);
+                }
+            }
+            // (Unparked by set_push_to_talk / set_push_to_mute /
+            // set_toggle_keys / set_overlay_lock_key; a wake-up with
+            // nothing set parks again.)
             std::thread::park();
             continue;
         }
-        if ptt != 0 {
-            let want = if pressed(ptt) {
-                released_at = None;
-                true
-            } else {
-                let since = *released_at.get_or_insert_with(Instant::now);
-                sending && since.elapsed() < Duration::from_millis(RELEASE_MS)
-            };
-            if want != sending {
-                // (Checked again under the lock: the mode may have changed
-                // while RustCord looked.)
-                let _mode = PTT_MODE.lock().unwrap_or_else(|e| e.into_inner());
-                if PTT_KEY.load(Ordering::Acquire) != 0 {
-                    sending = want;
-                    voice::set_push_to_talk(Some(sending));
-                    push_edge(sending);
+        let ptt_down = ptt != 0 && pressed(ptt);
+        if ptt_down {
+            released_at = None;
+        } else if ptt_was_down {
+            released_at = Some(Instant::now());
+        }
+        ptt_was_down = ptt_down;
+        let ptm_down = ptm != 0 && pressed(ptm);
+        let delay = Duration::from_millis(u64::from(PTT_RELEASE_MS.load(Ordering::Acquire)));
+        let want = send_gate(ptt != 0, ptt_down, ptm_down, released_at.map(|at| at.elapsed()), delay);
+        if gate != Some(want) {
+            // (Checked again under the lock: the keys may have changed
+            // while RustCord looked, and a setter's own update must not be
+            // overwritten by this older look.)
+            let _mode = PTT_MODE.lock().unwrap_or_else(|e| e.into_inner());
+            if PTT_KEY.load(Ordering::Acquire) == ptt && PTM_KEY.load(Ordering::Acquire) == ptm {
+                gate = Some(want);
+                match want {
+                    SendGate::VoiceActivity => {
+                        voice::set_push_to_mute(false);
+                        voice::set_push_to_talk(None);
+                    }
+                    SendGate::Open => {
+                        voice::set_push_to_mute(false);
+                        voice::set_push_to_talk(Some(true));
+                    }
+                    SendGate::Closed => {
+                        voice::set_push_to_mute(ptm_down);
+                        voice::set_push_to_talk((ptt != 0).then_some(false));
+                    }
                 }
+                let now_sending = want == SendGate::Open;
+                if now_sending != sending {
+                    // Push to Talk's activate / deactivate sounds. (Push to
+                    // Mute in voice activity never opens the gate, so it
+                    // makes no sound of its own.)
+                    sending = now_sending;
+                    push_edge(now_sending);
+                }
+            } else {
+                gate = None;
             }
         }
         let hit = toggle_hits(&keys, &mut held, pressed, held_modifiers, others_down);
@@ -541,7 +657,7 @@ fn watch() {
         if hit & OVERLAY_LOCK != 0 {
             crate::overlay::lock_key_pressed();
         }
-        std::thread::sleep(if ptt != 0 { PTT_POLL } else { TOGGLE_POLL });
+        std::thread::sleep(if ptt != 0 || ptm != 0 { PTT_POLL } else { TOGGLE_POLL });
     }
 }
 
@@ -597,6 +713,38 @@ fn toggle_hits(keys: &[(u8, Option<(u32, u32)>)], held: &mut Held, key_down: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_send_gate_follows_the_mode_the_keys_and_the_release_delay() {
+        let delay = Duration::from_millis(200);
+        let gate = |ptt_mode, ptt_down, ptm_down, since_ms: Option<u64>| {
+            send_gate(ptt_mode, ptt_down, ptm_down, since_ms.map(Duration::from_millis), delay)
+        };
+        // Voice activity is the default and stays voice activity.
+        assert_eq!(gate(false, false, false, None), SendGate::VoiceActivity);
+        assert_eq!(gate(false, true, false, None), SendGate::VoiceActivity);
+        // Push to Talk: closed until held, open while held.
+        assert_eq!(gate(true, false, false, None), SendGate::Closed);
+        assert_eq!(gate(true, true, false, None), SendGate::Open);
+        // Let go: open for the release delay, closed once it has passed.
+        assert_eq!(gate(true, false, false, Some(0)), SendGate::Open);
+        assert_eq!(gate(true, false, false, Some(199)), SendGate::Open);
+        assert_eq!(gate(true, false, false, Some(200)), SendGate::Closed);
+        assert_eq!(gate(true, false, false, Some(2_000)), SendGate::Closed);
+        // A delay of nothing closes at once.
+        assert_eq!(send_gate(true, false, false, Some(Duration::ZERO), Duration::ZERO), SendGate::Closed);
+        // Push to Mute closes the gate at once in either mode, even while
+        // Push to Talk is held or its delay is still running; letting it go
+        // inside the delay opens the gate for the rest of it.
+        assert_eq!(gate(false, false, true, None), SendGate::Closed);
+        assert_eq!(gate(true, true, true, None), SendGate::Closed);
+        assert_eq!(gate(true, false, true, Some(50)), SendGate::Closed);
+        assert_eq!(gate(true, false, false, Some(50)), SendGate::Open);
+        // The delay the settings may hold.
+        assert_eq!(clamp_release_delay_ms(0), 0);
+        assert_eq!(clamp_release_delay_ms(RELEASE_DELAY_DEFAULT_MS), RELEASE_DELAY_DEFAULT_MS);
+        assert_eq!(clamp_release_delay_ms(u32::MAX), RELEASE_DELAY_MAX_MS);
+    }
 
     /// No other key down (for shortcuts that aren't Shift, Ctrl or Alt alone).
     fn none(_: u32) -> [u64; 4] {

@@ -439,6 +439,12 @@ pub struct VoicePrefs {
     /// voice activity. The key is a Windows virtual-key code (0: not set yet).
     pub push_to_talk: bool,
     pub ptt_key: u32,
+    /// Push to Talk's release delay: how long sending carries on after the
+    /// key is let go, in milliseconds, so a word's ending is not cut off.
+    pub ptt_release_delay_ms: u32,
+    /// Push to Mute: send nothing while this key is held, in either input
+    /// mode. A Windows virtual-key code; 0 is off (not set).
+    pub push_to_mute_key: u32,
     /// System > Custom Keybinds: Toggle Mute, Toggle Deafen, Toggle Screen
     /// Share and Toggle Streamer Mode (Windows), a virtual key (a mouse button
     /// too) with `overlay::MOD_*` modifier bits, as recorded by
@@ -547,6 +553,8 @@ impl Default for VoicePrefs {
             sound_uses: Default::default(),
             push_to_talk: false,
             ptt_key: 0,
+            ptt_release_delay_ms: crate::hotkey::RELEASE_DELAY_DEFAULT_MS,
+            push_to_mute_key: 0,
             toggle_screen_share_key: 0,
             toggle_screen_share_mods: 0,
             toggle_streamer_mode_key: 0,
@@ -615,6 +623,7 @@ impl VoicePrefs {
         // (Keybinds, chat previews and the hide-camera question aren't voice settings.)
         self.message_previews_off = old.message_previews_off;
         self.skip_hide_own_video_alert = old.skip_hide_own_video_alert;
+        self.push_to_mute_key = old.push_to_mute_key;
         self.toggle_mute_key = old.toggle_mute_key;
         self.toggle_mute_mods = old.toggle_mute_mods;
         self.toggle_deafen_key = old.toggle_deafen_key;
@@ -667,6 +676,19 @@ impl VoicePrefs {
     /// pressing it would also hold Push to Talk, so the toggle stays off.
     pub fn toggle_is_push_to_talk(&self, which: crate::hotkey::Toggle) -> bool {
         self.push_to_talk && self.toggle_key(which).is_some_and(|combo| crate::hotkey::combo_uses(combo, self.ptt_key))
+    }
+
+    /// The Push to Mute key in effect, if any: set, and not the Push to Talk
+    /// key while Push to Talk is the input mode (one key cannot both send
+    /// and silence, so Push to Talk keeps it and Push to Mute stays off).
+    pub fn push_to_mute(&self) -> Option<u32> {
+        (self.push_to_mute_key != 0 && !(self.push_to_talk && self.push_to_mute_key == self.ptt_key)).then_some(self.push_to_mute_key)
+    }
+
+    /// A toggle keybind on the Push to Mute key, as
+    /// [`VoicePrefs::toggle_is_push_to_talk`]: the toggle stays off.
+    pub fn toggle_is_push_to_mute(&self, which: crate::hotkey::Toggle) -> bool {
+        self.push_to_mute().is_some_and(|key| self.toggle_key(which).is_some_and(|combo| crate::hotkey::combo_uses(combo, key)))
     }
 
     /// Automatic input sensitivity is chosen (on out of the box, as in Discord's
@@ -778,8 +800,14 @@ impl VoiceUi {
         voice::set_video_hardware_acceleration(self.prefs.video_hardware_acceleration);
         voice::set_fullscreen_fix(self.prefs.fullscreen_fix);
         // (Push to Talk without a key yet would mute you for good: voice activity until one is set.)
-        crate::hotkey::set_push_to_talk((self.prefs.push_to_talk && self.prefs.ptt_key != 0).then_some(self.prefs.ptt_key));
-        let toggle = |which| self.prefs.toggle_key(which).filter(|_| !self.prefs.toggle_is_push_to_talk(which));
+        crate::hotkey::set_push_to_talk(
+            (self.prefs.push_to_talk && self.prefs.ptt_key != 0).then_some(self.prefs.ptt_key),
+            self.prefs.ptt_release_delay_ms,
+        );
+        crate::hotkey::set_push_to_mute(self.prefs.push_to_mute());
+        let toggle = |which| {
+            self.prefs.toggle_key(which).filter(|_| !self.prefs.toggle_is_push_to_talk(which) && !self.prefs.toggle_is_push_to_mute(which))
+        };
         crate::hotkey::set_toggle_keys(crate::hotkey::Toggle::ALL.map(toggle));
     }
 
@@ -1009,9 +1037,15 @@ impl RustCord {
             self.dismissed_calls.remove(&channel);
             return;
         }
-        // Who is already in it (CALL_CREATE carries their voice states).
+        // Who is in it. CALL_CREATE lists people already there (a snapshot:
+        // no timer starts for them, a restored one may resume); a
+        // CALL_UPDATE naming someone new is them joining, observed live.
         for state in d["voice_states"].as_array().into_iter().flatten() {
-            self.store.voice_state_update(state);
+            if name == "CALL_CREATE" {
+                self.store.voice_state_snapshot(state);
+            } else {
+                self.store.voice_state_update(state);
+            }
         }
         let ringing: Vec<Id> = d["ringing"].as_array().into_iter().flatten().filter_map(Id::from_value).collect();
         let me = self.store.me_id();
@@ -1443,7 +1477,7 @@ impl RustCord {
         use rencord::plugins::voice_effects;
         let effects = self.rencord.enabled(voice_effects::ID).map(|p| voice_effects::options(&p.settings)).unwrap_or_default();
         voice::set_voice_effects(voice::VoiceEffects {
-            eq: effects.eq, pitch: effects.pitch, echo: effects.echo, robot: effects.robot, radio: effects.radio,
+            eq: effects.eq, pitch: effects.pitch, echo: effects.echo, robot: effects.robot, radio: effects.radio, style: effects.style,
         });
         use rencord::plugins::volume_booster::{ID, highest};
         let limit = self.rencord.enabled(ID).map_or(200, |p| highest(&p.settings.text("highestVolume")));
@@ -2463,6 +2497,34 @@ mod tests {
         assert_eq!(prefs.stream_attenuation_strength, 50.0);
         assert!(prefs.local_soundboard_mutes.contains(&2) && prefs.disabled_videos.contains(&3));
         assert!(prefs.stream_mutes.contains(&4) && prefs.message_previews_off.contains(&5));
+    }
+
+    #[test]
+    fn push_to_talk_delay_and_push_to_mute_default_off_and_yield_to_push_to_talk() {
+        // A settings file from before these choices: voice activity, the
+        // release delay as it used to feel, and no Push to Mute key.
+        let old: VoicePrefs = serde_json::from_str("{}").unwrap();
+        assert!(!old.push_to_talk && old.ptt_key == 0);
+        assert_eq!(old.ptt_release_delay_ms, crate::hotkey::RELEASE_DELAY_DEFAULT_MS);
+        assert_eq!(old.push_to_mute(), None);
+        // Set, in voice activity it is in effect; on the Push to Talk key
+        // with Push to Talk on, Push to Talk keeps the key.
+        let mut prefs = VoicePrefs { push_to_mute_key: 0x56, ..Default::default() };
+        assert_eq!(prefs.push_to_mute(), Some(0x56));
+        prefs.push_to_talk = true;
+        prefs.ptt_key = 0x56;
+        assert_eq!(prefs.push_to_mute(), None);
+        prefs.ptt_key = 0x42;
+        assert_eq!(prefs.push_to_mute(), Some(0x56));
+        // A toggle on the Push to Mute key stays off, like one on Push to Talk's.
+        prefs.toggle_mute_key = 0x56;
+        assert!(prefs.toggle_is_push_to_mute(crate::hotkey::Toggle::Mute));
+        // The key is a keybind: resetting voice settings keeps it, while the
+        // input mode and its delay go back to their defaults.
+        prefs.ptt_release_delay_ms = 900;
+        prefs.reset();
+        assert_eq!(prefs.push_to_mute_key, 0x56);
+        assert!(!prefs.push_to_talk && prefs.ptt_release_delay_ms == crate::hotkey::RELEASE_DELAY_DEFAULT_MS);
     }
 
     #[test]

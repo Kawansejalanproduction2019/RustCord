@@ -732,7 +732,7 @@ const SINGLE: &[(SettingsTab, usize, &[&str])] = &[
     (SettingsTab::Notifications, 2, &["Let Calls Ring", "Quiet Hours"]),
     (SettingsTab::Notifications, 3, &["Enable Unread Message Badge"]),
     (SettingsTab::VoiceVideo, 0, &["Microphone Volume", "Speaker Volume", "Microphone Boost", "Input Sensitivity", "Input Profile"]),
-    (SettingsTab::VoiceVideo, 0, &["Noise Suppression", "Echo Cancellation", "Automatic Gain Control", "Input Mode", "Speaking Ring"]),
+    (SettingsTab::VoiceVideo, 0, &["Noise Suppression", "Echo Cancellation", "Automatic Gain Control", "Input Mode", "Push to Talk", "Release Delay", "Push to Mute", "Speaking Ring"]),
     (SettingsTab::VoiceVideo, 1, &["Always preview video", "Mirror my own camera"]),
     (SettingsTab::VoiceVideo, 2, &["Show Stream Previews", "Stream Info Overlay"]),
     (SettingsTab::VoiceVideo, 3, &["Voice chimes"]),
@@ -750,7 +750,7 @@ const SINGLE: &[(SettingsTab, usize, &[&str])] = &[
     (SettingsTab::System, 0, &["Automatically open RustCord when your computer starts up", "Safe Mode", "Open Discord Links in RustCord"]),
     (SettingsTab::System, 2, &["Back Up Settings", "Restore Settings"]),
     (SettingsTab::System, 3, &["Single games", "Save memory in the tray"]),
-    (SettingsTab::System, 4, &["Push to Talk"]),
+    (SettingsTab::System, 4, &["Push to Talk", "Push to Mute"]),
     (SettingsTab::Language, 0, &["Time format"]),
     (SettingsTab::RegisteredGames, 0, &["Detect Running Games"]),
     (SettingsTab::GameOverlay, 0, &["Enable Overlay", "Only show in games", "Overlay Position"]),
@@ -1327,6 +1327,7 @@ impl RustCord {
         ctx.data_mut(|d| {
             d.remove::<String>(egui::Id::new("settings_search"));
             d.remove::<bool>(egui::Id::new("settings_ptt_recording"));
+            d.remove::<bool>(egui::Id::new("settings_ptm_recording"));
             d.remove::<Sought>(sought_id());
         });
         // (Anything typed for an account change is forgotten.)
@@ -3381,7 +3382,9 @@ impl RustCord {
             self.voice_ui.prefs.push_to_talk = v;
             self.voice_ui.changed();
         }
-        self.ptt_shortcut_row(ui, t);
+        self.hold_shortcut_row(ui, t, "Shortcut", false);
+        self.hold_shortcut_row(ui, t, "Push to Mute", true);
+        note(ui, t, "Push to Mute sends nothing while its shortcut is held, in either input mode.");
         #[cfg(windows)]
         {
             for which in crate::hotkey::Toggle::ALL {
@@ -4124,15 +4127,17 @@ impl RustCord {
         note(ui, t, crate::voice_call::STAGE_NOT_ENCRYPTED);
     }
 
-    /// The Push-to-Talk shortcut: its key, and a button that records the
-    /// next key (or extra mouse button) you press, wherever the pointer is.
-    fn ptt_shortcut_row(&mut self, ui: &mut Ui, t: &Theme) {
-        let rec_id = egui::Id::new("settings_ptt_recording");
+    /// A held shortcut (Push to Talk's, or Push to Mute's): its key, and a
+    /// button that records the next key (or extra mouse button) you press,
+    /// wherever the pointer is.
+    fn hold_shortcut_row(&mut self, ui: &mut Ui, t: &Theme, label: &str, push_to_mute: bool) {
+        let rec_id = egui::Id::new(if push_to_mute { "settings_ptm_recording" } else { "settings_ptt_recording" });
         let recording = ui.data(|d| d.get_temp::<bool>(rec_id).unwrap_or(false));
-        let key = self.voice_ui.prefs.ptt_key;
+        let key = if push_to_mute { self.voice_ui.prefs.push_to_mute_key } else { self.voice_ui.prefs.ptt_key };
+        let mut set: Option<u32> = None;
         ui.horizontal(|ui| {
             ui.set_height(40.0);
-            ui.label(RichText::new(crate::i18n::tr("Shortcut")).font(crate::style::medium(16.0)).color(t.header_primary));
+            ui.label(RichText::new(crate::i18n::tr(label)).font(crate::style::medium(16.0)).color(t.header_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let b = if recording { primary_button(ui, t, "Press a key…") } else { secondary_button(ui, t, if key == 0 { "Record Keybind" } else { "Edit Keybind" }) };
                 if b.clicked() {
@@ -4140,6 +4145,12 @@ impl RustCord {
                         d.insert_temp(rec_id, !recording);
                         d.remove::<crate::hotkey::Before>(rec_id);
                     });
+                }
+                if key != 0 && !recording {
+                    ui.add_space(8.0);
+                    if secondary_button(ui, t, "Remove Keybind").clicked() {
+                        set = Some(0);
+                    }
                 }
                 ui.add_space(8.0);
                 if key != 0 {
@@ -4157,14 +4168,59 @@ impl RustCord {
             if ui.input(|i| i.key_pressed(Key::Escape)) {
                 ui.data_mut(|d| d.insert_temp(rec_id, false));
             } else if let Some(vk) = pressed {
-                self.voice_ui.prefs.ptt_key = vk;
-                self.voice_ui.changed();
+                set = Some(vk);
                 ui.data_mut(|d| d.insert_temp(rec_id, false));
             }
         }
-        if self.voice_ui.prefs.push_to_talk && self.voice_ui.prefs.ptt_key == 0 {
+        if let Some(vk) = set {
+            if push_to_mute {
+                self.voice_ui.prefs.push_to_mute_key = vk;
+            } else {
+                self.voice_ui.prefs.ptt_key = vk;
+            }
+            self.voice_ui.changed();
+        }
+        if !push_to_mute && self.voice_ui.prefs.push_to_talk && self.voice_ui.prefs.ptt_key == 0 {
             note(ui, t, "Until a shortcut is set, RustCord keeps sending while you speak.");
         }
+        if push_to_mute && self.voice_ui.prefs.push_to_mute_key != 0 && self.voice_ui.prefs.push_to_mute().is_none() {
+            note(ui, t, "Push to Talk uses this key, so Push to Mute is off.");
+        }
+        ui.add_space(8.0);
+    }
+
+    /// Push to Talk's release delay: how long sending carries on after the
+    /// shortcut is let go, so a word's ending is not cut off.
+    fn release_delay_row(&mut self, ui: &mut Ui, t: &Theme) {
+        field_label(ui, t, "Release Delay");
+        let (track, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 24.0), Sense::hover());
+        let mut v = crate::hotkey::clamp_release_delay_ms(self.voice_ui.prefs.ptt_release_delay_ms) as f32;
+        let (changed, done) = super::voice_menu::paint_slider_fmt(
+            ui,
+            t,
+            egui::Id::new("settings_ptt_release"),
+            track,
+            &mut v,
+            crate::hotkey::RELEASE_DELAY_MAX_MS as f32,
+            |v| format!("{v:.0} ms"),
+        );
+        if changed || done {
+            self.voice_ui.prefs.ptt_release_delay_ms = crate::hotkey::clamp_release_delay_ms(v.round().max(0.0) as u32);
+            if done {
+                self.voice_ui.changed();
+            } else {
+                self.voice_ui.apply();
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(crate::i18n::trf(
+                "RustCord keeps sending for {ms} ms after you let go of the shortcut, so the end of a word is not cut off.",
+                &[("ms", &format!("{}", self.voice_ui.prefs.ptt_release_delay_ms))],
+            ))
+            .size(13.0)
+            .color(t.text_muted),
+        );
         ui.add_space(8.0);
     }
 
@@ -4279,6 +4335,8 @@ impl RustCord {
             }
         } else if combo.is_some() && self.voice_ui.prefs.toggle_is_push_to_talk(which) {
             note(ui, t, "Push to Talk uses this key, so this shortcut is off.");
+        } else if combo.is_some() && self.voice_ui.prefs.toggle_is_push_to_mute(which) {
+            note(ui, t, "Push to Mute uses this key, so this shortcut is off.");
         } else if combo.is_some_and(|(key, mods)| mods == 0 && crate::hotkey::types_text(key)) {
             note(ui, t, "This key types too: the shortcut answers whenever you press it in another app.");
         }
@@ -4683,8 +4741,11 @@ impl RustCord {
         }
         if ptt {
             ui.add_space(8.0);
-            self.ptt_shortcut_row(ui, t);
+            self.hold_shortcut_row(ui, t, "Shortcut", false);
+            self.release_delay_row(ui, t);
         }
+        self.hold_shortcut_row(ui, t, "Push to Mute", true);
+        note(ui, t, "Push to Mute sends nothing while its shortcut is held, in either input mode.");
         ui.add_space(12.0);
         self.speaking_ring_ui(ui, t);
 

@@ -251,6 +251,10 @@ struct ConfigFile {
     profiles: BTreeMap<String, profiles::Profile>,
     #[serde(default)]
     plugins: BTreeMap<String, PluginConfig>,
+    /// API v2 external plugins' setting values, by plugin id. The plugins
+    /// themselves stay session-scoped and off until confirmed again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    external_settings: BTreeMap<String, BTreeMap<String, SettingValue>>,
     #[serde(default)]
     theme: ThemeConfig,
 }
@@ -262,6 +266,7 @@ pub struct Rencord {
     paused_theme: Option<ThemeConfig>,
     pub profiles: BTreeMap<String, profiles::Profile>,
     pub external: wasm::External,
+    external_settings: BTreeMap<String, BTreeMap<String, SettingValue>>,
     entries: Vec<Entry>,
     path: Option<PathBuf>,
     me: Option<Id>,
@@ -335,7 +340,7 @@ impl Rencord {
             .collect();
 
         let profiles = file.profiles.into_iter().take(20).collect();
-        let mut r = Self { paused, paused_theme: None, profiles, entries, path, me: None, theme: file.theme, external: Default::default() };
+        let mut r = Self { paused, paused_theme: None, profiles, entries, path, me: None, theme: file.theme, external: Default::default(), external_settings: file.external_settings };
         let me = r.me;
         for e in r.entries.iter_mut().filter(|e| e.enabled) {
             e.guarded(me, (), |p, cx| p.start(cx));
@@ -345,8 +350,11 @@ impl Rencord {
 
     pub fn save(&self) {
         let Some(path) = &self.path else { return };
+        let mut external_settings = self.external_settings.clone();
+        external_settings.extend(self.external.saved_values());
         let file = ConfigFile {
             profiles: self.profiles.clone(),
+            external_settings,
             plugins: self
                 .entries
                 .iter()
@@ -406,6 +414,22 @@ impl Rencord {
             self.external = Default::default();
         }
         self.me = me;
+    }
+
+    /// Rescan the external plugins folder and re-apply saved setting
+    /// values. Every external plugin turns off, as a reload always has.
+    pub fn reload_external(&mut self, root: &std::path::Path) {
+        self.external.reload(root);
+        let saved = self.external_settings.clone();
+        self.external.apply_saved(&saved);
+    }
+
+    /// Change an external plugin's declared setting and save it.
+    pub fn set_external_setting(&mut self, index: usize, key: &str, value: SettingValue) {
+        if self.external.set_setting(index, key, value) {
+            self.external_settings.extend(self.external.saved_values());
+            self.save();
+        }
     }
 
     pub fn entries(&self) -> &[Entry] {

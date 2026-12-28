@@ -522,11 +522,28 @@ pub struct Store {
     /// Mute / deafen / stream flags of everyone in voice, by (channel, user):
     /// see [`Self::voice_flags_in`].
     pub voice_flags: HashMap<(Id, Id), VoiceFlags>,
-    /// When each person was first seen in a voice channel, by (channel,
-    /// user), for the elapsed time beside their name. First seen, not
-    /// joined: Discord sends no join time, so someone already there when
-    /// RustCord connects counts from then.
-    pub voice_since: HashMap<(Id, Id), Instant>,
+    /// When each person's join of a voice channel was observed live, by
+    /// (channel, user), for the elapsed time beside their name. Discord
+    /// sends no join time, so someone already there in the READY /
+    /// READY_SUPPLEMENTAL snapshot has no entry and no timer is shown for
+    /// them: counting from connect would be a made-up join time. An entry
+    /// restored from disk (see [`Store::restore_voice_since`]) only lands
+    /// here once a snapshot lists that person in that same channel again.
+    pub voice_since: HashMap<(Id, Id), VoiceSince>,
+    /// Observed join times not yet confirmed by a snapshot: restored from
+    /// disk at start, or carried over a reconnect's READY. Never shown;
+    /// a snapshot listing the person in that channel promotes one to
+    /// [`Self::voice_since`], the rest expire unconfirmed.
+    voice_since_pending: HashMap<(Id, Id), PendingVoiceSince>,
+    /// Whose account the join times above belong to (they are kept per
+    /// account on disk; another account's must never confirm for this one).
+    voice_since_account: Option<Id>,
+    /// Between a compact READY and its READY_SUPPLEMENTAL the voice roster
+    /// is incomplete, so a live voice state for someone not in it yet may
+    /// be a flag change of a person who was already there, not a join.
+    voice_snapshot_open: bool,
+    /// The join times changed since they were last written to disk.
+    voice_since_dirty: bool,
     /// Live Stages, by their stage channel (Discord's StageInstanceStore).
     pub stage_instances: HashMap<Id, StageInstance>,
     /// You as a member of each server: rules screening, join time, flags.
@@ -573,6 +590,70 @@ pub struct GuildVoiceUsers {
     pub stage: Vec<Id>,
     pub voice: Vec<Id>,
     pub streaming: Vec<Id>,
+}
+
+/// A voice join RustCord observed, kept as a wall-clock start (what is
+/// written to disk, so a restart can resume the timer) plus a monotonic
+/// anchor (what the shown elapsed time counts from, so a clock change
+/// mid-session doesn't make it jump). A restored entry's anchor is the
+/// restore moment, with the time already elapsed as its base.
+#[derive(Clone, Copy, Debug)]
+pub struct VoiceSince {
+    /// Unix seconds when the join was observed.
+    pub unix: i64,
+    base_secs: u64,
+    anchor: Instant,
+}
+
+impl VoiceSince {
+    fn now() -> Self {
+        VoiceSince { unix: now_unix(), base_secs: 0, anchor: Instant::now() }
+    }
+
+    fn restored(unix: i64, now: i64) -> Self {
+        VoiceSince { unix, base_secs: (now - unix).max(0) as u64, anchor: Instant::now() }
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.base_secs + self.anchor.elapsed().as_secs()
+    }
+}
+
+/// A restored or carried-over join time waiting for a snapshot to confirm
+/// the person is still in that channel (see `Store::voice_since_pending`).
+#[derive(Clone, Copy, Debug)]
+struct PendingVoiceSince {
+    since: VoiceSince,
+    confirm_by: Instant,
+}
+
+/// How old an observed join may be and still resume after a restart or
+/// reconnect. Past this the person may well have left and rejoined while
+/// RustCord wasn't watching, so the timer stays hidden rather than wrong.
+/// (A timer observed in this run is never cut off by age.)
+const VOICE_SINCE_MAX_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+/// How long a restored join time waits for a snapshot (READY_SUPPLEMENTAL,
+/// a re-announced DM call, an unavailable server coming back) to confirm
+/// it before it is dropped as unconfirmed.
+const VOICE_SINCE_CONFIRM_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// Join times kept at most (confirmed and pending together): a bound on
+/// the file and the maps, oldest pending dropped first.
+const VOICE_SINCE_MAX_ENTRIES: usize = 8192;
+
+/// Where a voice state came from, which decides whether entering a
+/// channel in it may start a timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceOrigin {
+    /// A live change while connected: entering a channel is an observed join.
+    Live,
+    /// A listing of who is already there (READY, READY_SUPPLEMENTAL,
+    /// GUILD_CREATE, CALL_CREATE): entering is not a join, only proof a
+    /// restored join time still belongs to that channel.
+    Snapshot,
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1006,7 +1087,31 @@ impl Store {
         self.voice.clear();
         self.voice_at.clear();
         self.voice_flags.clear();
-        self.voice_since.clear();
+        // Voice join times are not cleared with the roster: confirmed ones
+        // become pending and only come back if this snapshot (or the
+        // READY_SUPPLEMENTAL / call announcement after it) lists the person
+        // in the same channel. Whoever the snapshot lists without a pending
+        // entry was already there, and gets no timer. Another account's
+        // entries never carry over.
+        if self.voice_since_account.is_some() && self.voice_since_account != me {
+            self.voice_since.clear();
+            self.voice_since_pending.clear();
+        }
+        self.voice_since_account = me.or(self.voice_since_account);
+        let confirm_by = Instant::now() + VOICE_SINCE_CONFIRM_WINDOW;
+        for (key, since) in self.voice_since.drain() {
+            self.voice_since_pending.insert(key, PendingVoiceSince { since, confirm_by });
+        }
+        for pending in self.voice_since_pending.values_mut() {
+            pending.confirm_by = confirm_by;
+        }
+        // The compact READY's voice states follow in READY_SUPPLEMENTAL;
+        // the classic one's are in the guilds below, complete at once. (The
+        // cached snapshot is compact-shaped, with voice states stripped:
+        // it opens the window and the live READY after it decides.)
+        let guilds = d["guilds"].as_array();
+        self.voice_snapshot_open = d["users"].is_array()
+            && guilds.is_some_and(|g| g.len() == d["merged_members"].as_array().map_or(usize::MAX, Vec::len) && g.iter().all(|g| g.get("voice_states").is_none()));
         self.stage_instances.clear();
         if let Some(guilds) = d["guilds"].as_array() {
             for g in guilds {
@@ -1148,7 +1253,9 @@ impl Store {
             }
         }
         for vs in d["updated_voice_states"].as_array().into_iter().flatten() {
-            self.voice_state_in(Some(guild), vs);
+            // A live change gathered for a closed server, not a snapshot:
+            // someone new in it joined while RustCord was connected.
+            self.voice_state(Some(guild), vs, VoiceOrigin::Live);
         }
         // Left voice in this server (they may still be in a call elsewhere).
         for user in ids(&d["removed_voice_states"]) {
@@ -1228,6 +1335,14 @@ impl Store {
                 self.stage_instance_update(s);
             }
         }
+        // Who is already in voice here (GUILD_CREATE of a server just joined
+        // or back from an outage): a snapshot, so nobody in it gets a timer
+        // from now; a restored join time for the same channel resumes.
+        // (In READY this runs before the roster is rebuilt and the same
+        // states are read again there; either way the result is the same.)
+        for vs in g["voice_states"].as_array().into_iter().flatten() {
+            self.voice_state_in(Some(id), vs);
+        }
         // A server not seen before goes in front of the others, as in
         // Discord's client (so of those in no folder, the last listed is first).
         if !self.guild_order.contains(&id) {
@@ -1241,6 +1356,11 @@ impl Store {
         if let Some(g) = self.guilds.remove(&id) {
             for c in g.channels {
                 self.channels.remove(&c);
+                // Its voice roster and join times go with the server.
+                self.voice.remove(&c);
+                self.voice_at.retain(|_, ch| *ch != c);
+                self.voice_flags.retain(|(ch, _), _| *ch != c);
+                self.drop_voice_since_in(c);
             }
         }
         self.guild_order.retain(|g| *g != id);
@@ -1426,7 +1546,17 @@ impl Store {
         self.voice.remove(&id);
         self.voice_at.retain(|_, ch| *ch != id);
         self.voice_flags.retain(|(ch, _), _| *ch != id);
-        self.voice_since.retain(|(ch, _), _| *ch != id);
+        self.drop_voice_since_in(id);
+    }
+
+    /// Forget every voice join time (confirmed and pending) in `channel`.
+    fn drop_voice_since_in(&mut self, channel: Id) {
+        let before = self.voice_since.len() + self.voice_since_pending.len();
+        self.voice_since.retain(|(ch, _), _| *ch != channel);
+        self.voice_since_pending.retain(|(ch, _), _| *ch != channel);
+        if self.voice_since.len() + self.voice_since_pending.len() != before {
+            self.voice_since_dirty = true;
+        }
     }
 
     /// THREAD_LIST_SYNC: the active threads of a server (or of the channels
@@ -2768,19 +2898,43 @@ impl Store {
         self.voice.iter().find(|(_, users)| users.contains(&user)).map(|(c, _)| *c)
     }
 
-    /// A voice state (VOICE_STATE_UPDATE): where someone is, and their
-    /// mute / deafen / stream / camera flags.
+    /// A live voice state (VOICE_STATE_UPDATE, CALL_UPDATE): where someone
+    /// is, and their mute / deafen / stream / camera flags. A transition
+    /// into a channel here is a join RustCord observed, so its timer starts
+    /// now; a flag change of someone already there keeps theirs.
     pub fn voice_state_update(&mut self, v: &Value) {
-        self.voice_state_in(Id::from_value(&v["guild_id"]), v);
+        self.voice_state(Id::from_value(&v["guild_id"]), v, VoiceOrigin::Live);
     }
 
-    /// A voice state of `guild` (READY and READY_SUPPLEMENTAL list them per
-    /// server, without the server's id; `None` for a DM or group call, or to
-    /// go by the channel's server). Like Discord's VoiceStateStore, it moves
-    /// the person within that server only: a bot can be in a call in each
-    /// server, and leaving one doesn't take it out of the others.
+    /// A voice state from a snapshot listing of `guild` (READY and
+    /// READY_SUPPLEMENTAL list them per server, without the server's id;
+    /// GUILD_CREATE likewise; `None` for a DM or group call, or to go by
+    /// the channel's server). Whoever it lists was already there: no timer
+    /// starts, though a restored join time for that channel resumes.
     pub fn voice_state_in(&mut self, guild: Option<Id>, v: &Value) {
+        self.voice_state(guild, v, VoiceOrigin::Snapshot);
+    }
+
+    /// A voice state from a snapshot listing that names its own server
+    /// (CALL_CREATE's people already in a DM call).
+    pub fn voice_state_snapshot(&mut self, v: &Value) {
+        self.voice_state(Id::from_value(&v["guild_id"]), v, VoiceOrigin::Snapshot);
+    }
+
+    /// READY_SUPPLEMENTAL (or a resume) has brought the snapshot's voice
+    /// states: from here a live voice state for someone not in the roster
+    /// is a join, not possibly a flag change of someone already there.
+    pub fn voice_snapshot_done(&mut self) {
+        self.voice_snapshot_open = false;
+        self.prune_voice_since_pending();
+    }
+
+    /// Like Discord's VoiceStateStore, a voice state moves the person
+    /// within that server only: a bot can be in a call in each server, and
+    /// leaving one doesn't take it out of the others.
+    fn voice_state(&mut self, guild: Option<Id>, v: &Value, origin: VoiceOrigin) {
         let Some(user) = Id::from_value(&v["user_id"]) else { return };
+        self.prune_voice_since_pending();
         let channel = Id::from_value(&v["channel_id"]);
         let guild = guild.or_else(|| channel.and_then(|c| self.channels.get(&c)).and_then(|c| c.guild_id));
         let before = match channel {
@@ -2792,12 +2946,23 @@ impl Store {
                 self.leave_voice_channel(old, user);
             }
         }
+        if channel.is_none() {
+            // Gone from this server's voice: a pending join time for one of
+            // its channels can no longer be confirmed by them being there.
+            if let Some(g) = guild {
+                let before_len = self.voice_since_pending.len();
+                self.voice_since_pending.retain(|(ch, u), _| *u != user || self.channels.get(ch).and_then(|c| c.guild_id) != Some(g));
+                if self.voice_since_pending.len() != before_len {
+                    self.voice_since_dirty = true;
+                }
+            }
+        }
         if let Some(ch) = channel {
             let list = self.voice.entry(ch).or_default();
             if !list.contains(&user) {
                 list.push(user);
             }
-            self.voice_since.entry((ch, user)).or_insert_with(Instant::now);
+            self.note_voice_since(ch, user, before, origin);
             let flag = |k: &str| v[k].as_bool().unwrap_or(false);
             self.voice_flags.insert(
                 (ch, user),
@@ -2966,7 +3131,8 @@ impl Store {
         }
     }
 
-    /// Takes `user` out of a voice channel's list, with their flags there.
+    /// Takes `user` out of a voice channel's list, with their flags and
+    /// join time there: leaving or moving ends that channel's timer.
     fn leave_voice_channel(&mut self, channel: Id, user: Id) {
         if let Some(list) = self.voice.get_mut(&channel) {
             list.retain(|u| *u != user);
@@ -2975,12 +3141,150 @@ impl Store {
             }
         }
         self.voice_flags.remove(&(channel, user));
-        self.voice_since.remove(&(channel, user));
+        let had_timer = self.voice_since.remove(&(channel, user)).is_some();
+        let had_pending = self.voice_since_pending.remove(&(channel, user)).is_some();
+        if had_timer || had_pending {
+            self.voice_since_dirty = true;
+        }
     }
 
-    /// How long `user` has been seen in `channel`, in seconds.
+    /// `user` is in `channel` as of a voice state from `origin`, having
+    /// been in `before` in that server: start, resume or leave alone
+    /// their timer there. Only an observed live transition into the
+    /// channel starts one; a snapshot listing (or a live state while the
+    /// initial snapshot is still incomplete, when prior presence is
+    /// unknown) only resumes a pending restored join time, and otherwise
+    /// the person was already there and shows no timer.
+    fn note_voice_since(&mut self, channel: Id, user: Id, before: Option<Id>, origin: VoiceOrigin) {
+        let key = (channel, user);
+        if self.voice_since.contains_key(&key) {
+            self.voice_since_pending.remove(&key);
+            return;
+        }
+        let observed_join = origin == VoiceOrigin::Live && before != Some(channel) && (before.is_some() || !self.voice_snapshot_open);
+        if observed_join {
+            // A pending entry for this channel is superseded: they were
+            // not confirmed there, and this join is the one observed.
+            self.voice_since_pending.remove(&key);
+            self.voice_since.insert(key, VoiceSince::now());
+            self.voice_since_dirty = true;
+            self.cap_voice_since();
+        } else if let Some(pending) = self.voice_since_pending.remove(&key) {
+            // Still there, as the snapshot (or a flag change) proves: the
+            // timer resumes from the observed join. The persisted set is
+            // unchanged, so nothing to write.
+            if pending.confirm_by > Instant::now() && now_unix() - pending.since.unix <= VOICE_SINCE_MAX_AGE_SECS {
+                self.voice_since.insert(key, pending.since);
+            } else {
+                self.voice_since_dirty = true;
+            }
+        }
+    }
+
+    /// Drop pending join times no snapshot confirmed in time, or too old
+    /// to resume honestly.
+    fn prune_voice_since_pending(&mut self) {
+        if self.voice_since_pending.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let unix = now_unix();
+        let before = self.voice_since_pending.len();
+        self.voice_since_pending.retain(|_, p| p.confirm_by > now && unix - p.since.unix <= VOICE_SINCE_MAX_AGE_SECS);
+        if self.voice_since_pending.len() != before {
+            self.voice_since_dirty = true;
+        }
+    }
+
+    /// Keep the kept join times bounded, oldest pending first.
+    fn cap_voice_since(&mut self) {
+        while self.voice_since.len() + self.voice_since_pending.len() > VOICE_SINCE_MAX_ENTRIES {
+            let oldest_pending = self.voice_since_pending.iter().min_by_key(|(_, p)| p.since.unix).map(|(k, _)| *k);
+            match oldest_pending {
+                Some(key) => {
+                    self.voice_since_pending.remove(&key);
+                }
+                None => {
+                    let Some(key) = self.voice_since.iter().min_by_key(|(_, s)| s.unix).map(|(k, _)| *k) else { break };
+                    self.voice_since.remove(&key);
+                }
+            }
+            self.voice_since_dirty = true;
+        }
+    }
+
+    /// Whose account the kept voice join times belong to, if any yet.
+    pub fn voice_since_account(&self) -> Option<Id> {
+        self.voice_since_account
+    }
+
+    /// Take in `account`'s voice join times as kept on disk (`bytes` from
+    /// [`Self::voice_since_bytes`], empty for none): they wait pending
+    /// until a snapshot lists each person in that channel again, and only
+    /// then does their timer resume. Expired, future-dated and excess
+    /// entries are dropped. Another account's entries replace, never mix.
+    pub fn restore_voice_since(&mut self, account: Id, bytes: &[u8], now: i64) {
+        if self.voice_since_account != Some(account) {
+            self.voice_since.clear();
+            self.voice_since_pending.clear();
+            self.voice_since_account = Some(account);
+        }
+        let entries: Vec<(Id, Id, i64)> = serde_json::from_slice(bytes).unwrap_or_default();
+        let confirm_by = Instant::now() + VOICE_SINCE_CONFIRM_WINDOW;
+        let mut dropped = false;
+        // Newest first, so the cap keeps the most recent joins.
+        let mut entries = entries;
+        entries.sort_by_key(|(_, _, unix)| std::cmp::Reverse(*unix));
+        for (channel, user, unix) in entries {
+            let age = now - unix;
+            if channel.0 == 0 || user.0 == 0 || !(0..=VOICE_SINCE_MAX_AGE_SECS).contains(&age) {
+                dropped = true;
+                continue;
+            }
+            let key = (channel, user);
+            if self.voice_since.contains_key(&key) || self.voice_since_pending.contains_key(&key) {
+                continue;
+            }
+            if self.voice_since.len() + self.voice_since_pending.len() >= VOICE_SINCE_MAX_ENTRIES {
+                dropped = true;
+                continue;
+            }
+            self.voice_since_pending.insert(key, PendingVoiceSince { since: VoiceSince::restored(unix, now), confirm_by });
+        }
+        if dropped {
+            // The file still holds what was dropped; write the kept set.
+            self.voice_since_dirty = true;
+        }
+    }
+
+    /// The voice join times to keep on disk for this account: confirmed
+    /// and pending together, as `[channel, user, unix]` rows. Pending ones
+    /// are kept too, so closing RustCord mid-snapshot doesn't lose a
+    /// resume the next start could still confirm.
+    pub fn voice_since_bytes(&self) -> Vec<u8> {
+        let mut rows: Vec<(Id, Id, i64)> = self
+            .voice_since_pending
+            .iter()
+            .map(|((ch, u), p)| (*ch, *u, p.since.unix))
+            .chain(self.voice_since.iter().map(|((ch, u), s)| (*ch, *u, s.unix)))
+            .collect();
+        rows.sort();
+        rows.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        serde_json::to_vec(&rows).unwrap_or_default()
+    }
+
+    /// Whether the kept join times changed since they were last written,
+    /// clearing the mark. The caller writes [`Self::voice_since_bytes`]
+    /// for [`Self::voice_since_account`].
+    pub fn take_voice_since_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.voice_since_dirty)
+    }
+
+    /// How long ago `user`'s observed join of `channel` was, in seconds:
+    /// `None` when the join wasn't observed (they were already there, or
+    /// a restored time is still unconfirmed), so no timer is shown.
     pub fn voice_elapsed_secs(&self, channel: Id, user: Id) -> Option<u64> {
-        self.voice_since.get(&(channel, user)).map(|at| at.elapsed().as_secs())
+        self.voice_since.get(&(channel, user)).map(VoiceSince::elapsed_secs)
     }
 
     /// Mute / deafen / stream / camera flags of `user` in `channel` (all off
@@ -4315,22 +4619,185 @@ mod tests {
         assert!(store.voice.is_empty() && store.voice_flags.is_empty());
     }
 
-    /// The voice list's elapsed time counts from first seen in that
-    /// channel: flag updates keep it, leaving clears it, moving resets it.
+    /// The voice list's elapsed time counts from the observed live join
+    /// of that channel: flag updates keep it, leaving clears it, moving
+    /// resets it to the move.
     #[test]
-    fn voice_elapsed_counts_from_first_seen() {
+    fn voice_elapsed_counts_from_the_observed_join() {
         let mut store = Store::default();
         store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11" }));
-        let first = store.voice_since[&(Id(11), Id(7))];
+        let first = store.voice_since[&(Id(11), Id(7))].unix;
         store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
-        assert_eq!(store.voice_since[&(Id(11), Id(7))], first);
+        assert_eq!(store.voice_since[&(Id(11), Id(7))].unix, first);
         assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), Some(0));
         store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "12" }));
         assert!(!store.voice_since.contains_key(&(Id(11), Id(7))));
-        assert!(store.voice_since.contains_key(&(Id(12), Id(7))));
+        assert_eq!(store.voice_elapsed_secs(Id(12), Id(7)), Some(0));
         store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": null }));
         assert!(store.voice_since.is_empty());
         assert_eq!(store.voice_elapsed_secs(Id(12), Id(7)), None);
+        // The join and the leave both marked the kept set for writing.
+        assert!(store.take_voice_since_dirty());
+        assert_eq!(store.voice_since_bytes(), b"[]");
+    }
+
+    /// Someone already in voice in the initial snapshot gets no timer:
+    /// Discord sends no join time, and counting from connect would be
+    /// made up. Only a join observed live after the snapshot starts one.
+    #[test]
+    fn snapshot_voice_participants_get_no_timer() {
+        // Classic READY: voice states in the guild itself.
+        let mut store = Store::default();
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "guilds": [{ "id": "500", "name": "S", "roles": [], "channels": [{ "id": "11", "type": 2, "name": "Voice" }, { "id": "12", "type": 2, "name": "Other" }],
+                "voice_states": [{ "user_id": "7", "channel_id": "11" }] }],
+        }));
+        assert_eq!(store.voice[&Id(11)], [Id(7)]);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None, "already there at connect: no fake timer");
+        // A flag change of theirs is not a join either.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        // Moving is observed live: the new channel's timer starts then.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "12" }));
+        assert_eq!(store.voice_elapsed_secs(Id(12), Id(7)), Some(0));
+        // And a fresh join after the snapshot.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "8", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(8)), Some(0));
+
+        // Compact READY: voice states follow in READY_SUPPLEMENTAL. Until
+        // it lands, a live state for someone not in the roster may be a
+        // flag change of a person already there, so it starts nothing.
+        let mut store = Store::default();
+        store.load_ready(&json!({
+            "user": { "id": "1", "username": "me" },
+            "users": [],
+            "guilds": [{ "id": "500", "properties": { "name": "S" }, "roles": [], "channels": [{ "id": "11", "type": 2, "name": "Voice" }, { "id": "12", "type": 2, "name": "Other" }] }],
+            "merged_members": [[]],
+        }));
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None, "snapshot incomplete: prior presence unknown");
+        // READY_SUPPLEMENTAL lists them (and another person): still no timer.
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11", "self_mute": true }));
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "9", "channel_id": "11" }));
+        store.voice_snapshot_done();
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(9)), None);
+        // After the snapshot, a new arrival is an observed join.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "8", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(8)), Some(0));
+
+        // GUILD_CREATE of a server just joined lists who is already there.
+        let mut store = Store::default();
+        store.upsert_guild(&json!({ "id": "500", "name": "S", "channels": [{ "id": "11", "type": 2, "name": "Voice" }],
+            "voice_states": [{ "user_id": "7", "channel_id": "11" }] }));
+        assert_eq!(store.voice[&Id(11)], [Id(7)]);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        // Removing the server or the channel forgets its join times.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "8", "channel_id": "11" }));
+        assert!(store.voice_elapsed_secs(Id(11), Id(8)).is_some());
+        store.remove_guild(Id(500));
+        assert!(store.voice_since.is_empty() && store.voice.is_empty());
+    }
+
+    /// An observed join kept on disk resumes after a restart once the
+    /// snapshot lists the person in the same channel; unconfirmed,
+    /// expired, future-dated or another account's entries never show.
+    #[test]
+    fn restored_voice_timers_resume_only_when_confirmed() {
+        let now = 1_800_000_000i64;
+        let saved = |rows: serde_json::Value| rows.to_string().into_bytes();
+
+        // Confirmed in the same channel: resumes from the observed join.
+        let mut store = Store::default();
+        store.restore_voice_since(Id(1), &saved(json!([["11", "7", now - 3600]])), now);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None, "pending until a snapshot confirms it");
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11" }));
+        let elapsed = store.voice_elapsed_secs(Id(11), Id(7)).expect("resumed");
+        assert!((3600..3605).contains(&elapsed), "resumed from the join, got {elapsed}");
+        // Leaving ends it and empties the kept set.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": null }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        assert_eq!(store.voice_since_bytes(), b"[]");
+
+        // Listed in a different channel: the old timer does not follow;
+        // the move itself was not observed, so no timer there either.
+        let mut store = Store::default();
+        store.restore_voice_since(Id(1), &saved(json!([["11", "7", now - 3600]])), now);
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "12" }));
+        assert_eq!(store.voice_elapsed_secs(Id(12), Id(7)), None);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+
+        // Not listed at all, then joining live: the timer starts at the
+        // observed join, not at the stale restored time.
+        let mut store = Store::default();
+        store.restore_voice_since(Id(1), &saved(json!([["11", "7", now - 3600]])), now);
+        store.voice_snapshot_done();
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), Some(0));
+
+        // Expired (over a week) and future-dated entries are dropped.
+        let mut store = Store::default();
+        store.restore_voice_since(Id(1), &saved(json!([["11", "7", now - 8 * 24 * 3600], ["11", "8", now + 3600]])), now);
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11" }));
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "8", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(8)), None);
+        assert_eq!(store.voice_since_bytes(), b"[]");
+
+        // Another account's entries replace, never confirm for this one.
+        let mut store = Store::default();
+        store.restore_voice_since(Id(1), &saved(json!([["11", "7", now - 60]])), now);
+        store.restore_voice_since(Id(2), &saved(json!([])), now);
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        assert_eq!(store.voice_since_account(), Some(Id(2)));
+
+        // A reconnect's READY carries a confirmed timer over as pending:
+        // still listed, it resumes; no longer listed, it is gone.
+        let mut store = Store::default();
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11" }));
+        let joined = store.voice_since[&(Id(11), Id(7))].unix;
+        let ready = |states: serde_json::Value| json!({
+            "user": { "id": "1", "username": "me" },
+            "guilds": [{ "id": "500", "name": "S", "roles": [], "channels": [{ "id": "11", "type": 2, "name": "Voice" }], "voice_states": states }],
+        });
+        store.load_ready(&ready(json!([{ "user_id": "7", "channel_id": "11" }])));
+        assert_eq!(store.voice_since[&(Id(11), Id(7))].unix, joined, "resumed across the reconnect");
+        store.load_ready(&ready(json!([])));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None, "not listed: not shown");
+    }
+
+    /// Someone already in voice in the initial snapshot has no known join
+    /// time: no timer, however long RustCord stays open, and a later live
+    /// flag update does not invent one. Only leaving and rejoining under
+    /// RustCord's eyes starts a timer. A passive update is a live change
+    /// gathered for a closed server, not a snapshot: staying put keeps a
+    /// timer that was already running, and moving by one is an observed
+    /// join in the new channel.
+    #[test]
+    fn voice_elapsed_is_unknown_for_snapshot_participants() {
+        let mut store = Store::default();
+        // The READY / READY_SUPPLEMENTAL roster.
+        store.voice_state_in(Some(Id(500)), &json!({ "user_id": "7", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        // A live flag update for the same channel changes nothing.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11", "self_mute": true }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), None);
+        // Leaving and rejoining live starts the timer.
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": null }));
+        store.voice_state_update(&json!({ "guild_id": "500", "user_id": "7", "channel_id": "11" }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), Some(0));
+        // A passive update re-listing them in place keeps the timer, and
+        // a passive move is a live change: an observed join in the new
+        // channel, timed from the move.
+        store.passive_update(&json!({ "guild_id": "500", "updated_voice_states": [{ "user_id": "7", "channel_id": "11" }] }));
+        assert_eq!(store.voice_elapsed_secs(Id(11), Id(7)), Some(0));
+        store.passive_update(&json!({ "guild_id": "500", "updated_voice_states": [{ "user_id": "7", "channel_id": "12" }] }));
+        assert_eq!(store.voice_elapsed_secs(Id(12), Id(7)), Some(0));
+        // A call roster is a snapshot as well.
+        store.voice_state_snapshot(&json!({ "user_id": "8", "channel_id": "21" }));
+        assert_eq!(store.voice_elapsed_secs(Id(21), Id(8)), None);
     }
 
     /// A Stage's voice states read as Discord web reads them, and its

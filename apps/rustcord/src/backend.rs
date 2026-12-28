@@ -181,6 +181,8 @@ pub enum Command {
     FetchQuests,
     /// Accept a quest (with its sealed traffic metadata), then refresh.
     EnrollQuest { quest: Id, sealed: Option<String> },
+    /// Claim a finished quest's reward (the person's own click), then refresh.
+    ClaimQuest { quest: Id, sealed: Option<String> },
     FetchShop,
     /// Ask the gateway to put you in (or take you out of: `channel` None) a
     /// voice channel: op 4.
@@ -386,6 +388,8 @@ pub enum Event {
     /// A controller action Spotify refused.
     SpotifyFailed(String),
     Error(String),
+    /// Something worked; shown as a plain toast.
+    Notice(String),
     /// A theme from a link, and the first of its `@import`s that couldn't
     /// be loaded (its link and why), if any.
     Theme { source: String, result: Result<String, String>, failed: Option<(String, String)> },
@@ -1535,6 +1539,19 @@ async fn run(mut rx: UnboundedReceiver<Command>, base: Emitter) {
                             em.emit(Event::Quests(quests.map(|q| (q, orbs.ok())).map_err(|e| format!("{e:#}"))));
                         }
                         Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't accept the quest: {e}", &[("e", &format!("{e:#}"))]))),
+                    }
+                });
+            }
+            Command::ClaimQuest { quest, sealed } => {
+                let (http, em) = (http.clone(), em.clone());
+                tokio::spawn(async move {
+                    match http.claim_quest_reward(quest, sealed.as_deref()).await {
+                        Ok(()) => {
+                            em.emit(Event::Notice(crate::i18n::tr("Reward claimed.").into()));
+                            let (quests, orbs) = tokio::join!(http.quests(), http.orb_balance());
+                            em.emit(Event::Quests(quests.map(|q| (q, orbs.ok())).map_err(|e| format!("{e:#}"))));
+                        }
+                        Err(e) => em.emit(Event::Error(crate::i18n::trf("Couldn't claim the reward: {e}", &[("e", &format!("{e:#}"))]))),
                     }
                 });
             }

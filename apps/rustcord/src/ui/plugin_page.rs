@@ -630,7 +630,26 @@ fn external_plugins(ui: &mut Ui, t: &Theme, rencord: &mut rencord::Rencord) {
                     enable = Some(index);
                 }
                 if entry.failed {
-                    ui.label(RichText::new(tr("Plugin disabled after an error.")).color(t.danger));
+                    let text = match entry.last_error() {
+                        Some(reason) => trf(
+                            "Plugin disabled after an error: {reason}.",
+                            &[("reason", &tr(reason))],
+                        ),
+                        None => tr("Plugin disabled after an error.").to_string(),
+                    };
+                    ui.label(RichText::new(text).color(t.danger));
+                } else if let Some(reason) = entry.last_error() {
+                    // Still running (the bundled plugin degrades per
+                    // participant instead of disabling itself), but say
+                    // what last went wrong rather than hiding it.
+                    ui.label(
+                        RichText::new(trf(
+                            "Last error: {reason}.",
+                            &[("reason", &tr(reason))],
+                        ))
+                            .size(12.0)
+                            .color(t.text_muted),
+                    );
                 }
             });
             if !entry.description().is_empty() {
@@ -642,13 +661,25 @@ fn external_plugins(ui: &mut Ui, t: &Theme, rencord: &mut rencord::Rencord) {
                 // What confirming would allow, in plain language, beside the
                 // fingerprint it applies to.
                 ui.label(RichText::new(tr("This plugin can:")).color(t.header_secondary));
+                // The same plain-language list either way, but red is a
+                // warning about a stranger's code; the bundled plugin is
+                // RustCord's own, in the same sandbox, so it reads as
+                // information instead.
+                let colour = if entry.bundled() { t.text_muted } else { t.danger };
                 for warning in entry.warnings() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("-").color(t.danger));
-                        ui.label(RichText::new(tr(warning)).color(t.danger));
+                        ui.label(RichText::new("-").color(colour));
+                        ui.label(RichText::new(tr(warning)).color(colour));
                     });
                 }
-                ui.label(RichText::new(tr("Only enable plugins you trust.")).color(t.danger));
+                if entry.bundled() {
+                    ui.label(
+                        RichText::new(tr("Bundled with RustCord; it runs in the same sandbox as any other plugin."))
+                            .color(t.text_muted),
+                    );
+                } else {
+                    ui.label(RichText::new(tr("Only enable plugins you trust.")).color(t.danger));
+                }
             }
             if entry.pending {
                 ui.horizontal_wrapped(|ui| {

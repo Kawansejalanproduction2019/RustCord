@@ -1049,6 +1049,36 @@ pub struct RecordState {
     seeded_keywords: bool,
     synced_segments: usize,
     synced_alerts: usize,
+    /// An engine install running on its worker thread.
+    install: Option<InstallJob>,
+    /// An auto-transcribe batch (Record & transcribe) in flight.
+    auto_rx: Option<std::sync::mpsc::Receiver<AutoBatchResult>>,
+    /// Batches waiting behind the one in flight, oldest first.
+    auto_queue: Vec<Vec<(rencord::plugins::meeting_transcript::Participant, std::path::PathBuf)>>,
+    /// The config an auto batch notes with (the session may have been
+    /// stopped by leaving voice before the batch lands).
+    auto_config: Option<rencord::plugins::meeting_transcript::TranscriptConfig>,
+}
+
+/// One auto-transcribe batch's outcome: per file, who it belongs to,
+/// the raw segments recognised, and the honest per-file error if any.
+type AutoBatchResult = Vec<(
+    rencord::plugins::meeting_transcript::Participant,
+    std::path::PathBuf,
+    Vec<rencord::plugins::meeting_transcript::RawSegment>,
+    Option<String>,
+)>;
+
+/// Progress and outcome shared between the install worker and the panel.
+#[derive(Default)]
+struct InstallShared {
+    progress: Option<rencord::plugins::whisper_install::Progress>,
+    result: Option<Result<String, String>>,
+}
+
+struct InstallJob {
+    shared: std::sync::Arc<std::sync::Mutex<InstallShared>>,
+    cancel: rencord::plugins::whisper_install::CancelFlag,
 }
 
 impl RustCord {
@@ -1650,6 +1680,324 @@ impl RustCord {
         self.record.dir.clone()
     }
 
+    /// Where the in-app transcription engine installs: the config
+    /// folder's `whisper` directory. Deleting that folder removes it.
+    fn whisper_dir() -> Option<std::path::PathBuf> {
+        crate::paths::config_dir().map(|d| d.join("whisper"))
+    }
+
+    /// The transcription engine to use, in order: the in-app installed
+    /// engine (manifest-checked), then the whisper-cli + model paths
+    /// from the plugin settings, then no engine, stated honestly.
+    fn resolve_engine(
+        settings: Option<&rencord::PluginSettings>,
+    ) -> Box<dyn rencord::plugins::meeting_transcript::SttEngine + Send> {
+        use rencord::plugins::meeting_transcript as mt;
+        use rencord::plugins::whisper_install as wi;
+        if let Some(dir) = Self::whisper_dir() {
+            if wi::is_installed(&dir) {
+                let paths = wi::installed_paths(&dir);
+                return Box::new(mt::ExternalWhisperCpp::new(paths.whisper_cli, paths.model));
+            }
+        }
+        match settings {
+            Some(settings) => mt::engine_from_settings(settings),
+            None => Box::new(mt::NoEngine),
+        }
+    }
+
+    /// Record & transcribe: the recording just stopped with `files`
+    /// (this stop's files only). When the panel's auto flag is set,
+    /// transcribe the per-participant files on a worker thread. The
+    /// flag is cleared either way; failures are said plainly and the
+    /// recordings stay on disk.
+    fn maybe_start_auto_transcribe(&mut self, files: &[voice::record::RecordedFile]) {
+        use rencord::plugins::meeting_transcript as mt;
+        if !self.record.panel.auto_transcribe {
+            return;
+        }
+        self.record.panel.auto_transcribe = false;
+        let batch: Vec<(mt::Participant, std::path::PathBuf)> = files
+            .iter()
+            .filter_map(|file| {
+                file.user_id.map(|user_id| {
+                    (
+                        mt::Participant {
+                            user_id,
+                            name: file.name.clone(),
+                        },
+                        file.path.clone(),
+                    )
+                })
+            })
+            .collect();
+        if batch.is_empty() {
+            self.record.panel.status_line =
+                "Rekaman tersimpan, tapi tidak ada file per peserta untuk ditranskrip otomatis."
+                    .to_string();
+            return;
+        }
+        if self.record.auto_rx.is_some() {
+            let count = batch.len();
+            self.record.auto_queue.push(batch);
+            self.record.panel.status_line = format!(
+                "Transkrip otomatis antre: {count} file menunggu batch yang sedang jalan."
+            );
+            return;
+        }
+        self.spawn_auto_transcribe(batch);
+    }
+
+    fn spawn_auto_transcribe(
+        &mut self,
+        batch: Vec<(
+            rencord::plugins::meeting_transcript::Participant,
+            std::path::PathBuf,
+        )>,
+    ) {
+        use rencord::plugins::meeting_transcript as mt;
+        let settings = self.rencord.enabled(mt::ID).map(|p| p.settings.clone());
+        let engine = Self::resolve_engine(settings.as_ref());
+        if let mt::EngineStatus::Unavailable { reason } = engine.status() {
+            self.record.panel.engine = mt::EngineStatus::Unavailable {
+                reason: reason.clone(),
+            };
+            self.record.panel.status_line = format!(
+                "Transkrip otomatis tidak jalan: {reason} File rekaman tetap tersimpan lokal."
+            );
+            return;
+        }
+        // Note with the config the session last used; if noting was
+        // stopped by leaving voice, the batch result restarts it
+        // visibly when it lands (see poll_auto_transcribe).
+        let config = self.record.config.clone().unwrap_or_else(|| {
+            self.transcript_config(self.record.panel.filter(), self.record.panel.keyword_list())
+        });
+        self.record.auto_config = Some(config.clone());
+        let count = batch.len();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.record.auto_rx = Some(rx);
+        self.record.panel.status_line = format!(
+            "Mentranskrip {count} file per peserta secara lokal..."
+        );
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("rustcord-auto-transcribe".into())
+            .spawn(move || {
+                let mut session = mt::Session::new();
+                session.start_manual(config);
+                let report = mt::transcribe_files(&mut session, &*engine, &batch, "id");
+                let result: AutoBatchResult = report
+                    .results
+                    .into_iter()
+                    .map(|file| {
+                        (
+                            file.participant,
+                            file.path,
+                            file.noted
+                                .into_iter()
+                                .map(|i| mt::RawSegment {
+                                    start: i.segment.start,
+                                    end: i.segment.end,
+                                    text: i.segment.text,
+                                })
+                                .collect(),
+                            file.error,
+                        )
+                    })
+                    .collect();
+                let _ = tx.send(result);
+                ctx.request_repaint();
+            })
+            .ok();
+        // A spawn failure leaves the receiver disconnected; the poll
+        // reports it instead of hanging.
+    }
+
+    fn poll_auto_transcribe(&mut self) {
+        let Some(rx) = &self.record.auto_rx else { return };
+        match rx.try_recv() {
+            Ok(results) => {
+                self.record.auto_rx = None;
+                if !self.record.session.is_on() {
+                    // Leaving voice stopped noting; the batch the user
+                    // asked for still lands, noting visibly back on.
+                    let config = self.record.auto_config.clone().unwrap_or_else(|| {
+                        self.transcript_config(
+                            self.record.panel.filter(),
+                            self.record.panel.keyword_list(),
+                        )
+                    });
+                    self.record.session.start_manual(config.clone());
+                    self.record.config = Some(config);
+                    self.record.panel.transcript_on = true;
+                }
+                let mut noted = 0usize;
+                let mut failures: Vec<String> = Vec::new();
+                for (speaker, path, raw, error) in &results {
+                    for segment in raw {
+                        if self
+                            .record
+                            .session
+                            .ingest(speaker, segment.start, segment.end, &segment.text)
+                            .is_some()
+                        {
+                            noted += 1;
+                        }
+                    }
+                    if let Some(error) = error {
+                        failures.push(format!(
+                            "{} ({}): {error}",
+                            speaker.name,
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                }
+                self.record.synced_segments = usize::MAX;
+                let files = results.len();
+                self.record.panel.status_line = if failures.is_empty() {
+                    format!(
+                        "Transkrip otomatis selesai: {noted} segmen dari {files} file per peserta."
+                    )
+                } else {
+                    format!(
+                        "Transkrip otomatis selesai sebagian: {noted} segmen dari {files} file. Gagal: {}",
+                        failures.join("; ")
+                    )
+                };
+                if !self.record.auto_queue.is_empty() {
+                    let next = self.record.auto_queue.remove(0);
+                    self.spawn_auto_transcribe(next);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.record.auto_rx = None;
+                self.record.panel.status_line =
+                    "Transkrip otomatis berhenti tanpa hasil. File rekaman tetap tersimpan lokal."
+                        .to_string();
+                if !self.record.auto_queue.is_empty() {
+                    let next = self.record.auto_queue.remove(0);
+                    self.spawn_auto_transcribe(next);
+                }
+            }
+        }
+    }
+
+    /// Start the engine install. Only reached from the panel's confirm
+    /// click on the full consent text, which is where consent is
+    /// granted; the first Install click downloads nothing.
+    fn start_engine_install(&mut self) {
+        use rencord::plugins::whisper_install as wi;
+        if self.record.install.is_some() {
+            self.record.panel.status_line = "Install engine masih jalan.".to_string();
+            return;
+        }
+        let Some(dir) = Self::whisper_dir() else {
+            self.record.panel.status_line =
+                "Folder konfigurasi lokal tidak ditemukan; engine tidak bisa dipasang.".to_string();
+            return;
+        };
+        let plan = wi::InstallPlan::new(dir);
+        // The user just confirmed this exact plan's consent text.
+        let consent = plan.grant_consent();
+        let cancel = wi::CancelFlag::new();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(InstallShared {
+            progress: Some(wi::Progress {
+                state: wi::InstallState::AwaitingConsent,
+                artifact_downloaded: 0,
+                artifact_total: 0,
+                downloaded: 0,
+                total: plan.total_download_bytes(),
+            }),
+            result: None,
+        }));
+        self.record.panel.install_progress = shared
+            .lock()
+            .ok()
+            .and_then(|state| state.progress.clone());
+        self.record.panel.status_line =
+            "Mengunduh engine transkrip lokal (199 MB). Bisa dibatalkan.".to_string();
+        let job_cancel = cancel.clone();
+        let worker_shared = shared.clone();
+        let ctx = self.ctx.clone();
+        self.record.install = Some(InstallJob { shared, cancel });
+        let spawned = std::thread::Builder::new()
+            .name("rustcord-whisper-install".into())
+            .spawn(move || {
+                let mut transport = crate::whisper_wire::ReqwestTransport;
+                let mut extractor = crate::whisper_wire::ZipReader;
+                let progress_shared = worker_shared.clone();
+                let progress_ctx = ctx.clone();
+                let mut progress = move |update: &wi::Progress| {
+                    if let Ok(mut state) = progress_shared.lock() {
+                        state.progress = Some(update.clone());
+                    }
+                    progress_ctx.request_repaint();
+                };
+                let result = wi::install(
+                    &plan,
+                    consent,
+                    &mut transport,
+                    &mut extractor,
+                    &job_cancel,
+                    &mut progress,
+                )
+                .map(|paths| paths.dir.display().to_string())
+                .map_err(|error| error.to_string());
+                if let Ok(mut state) = worker_shared.lock() {
+                    state.result = Some(result);
+                }
+                ctx.request_repaint();
+            });
+        if let Err(error) = spawned {
+            self.record.install = None;
+            self.record.panel.install_progress = Some(wi::Progress {
+                state: wi::InstallState::Failed {
+                    reason: format!("could not start the install thread: {error}"),
+                },
+                artifact_downloaded: 0,
+                artifact_total: 0,
+                downloaded: 0,
+                total: wi::InstallPlan::new(
+                    Self::whisper_dir().unwrap_or_default(),
+                )
+                .total_download_bytes(),
+            });
+            self.record.panel.status_line =
+                format!("Install engine gagal mulai: {error}");
+        }
+    }
+
+    fn poll_engine_install(&mut self) {
+        let Some(job) = &self.record.install else { return };
+        let (progress, result) = match job.shared.lock() {
+            Ok(mut state) => (state.progress.clone(), state.result.take()),
+            Err(_) => (None, None),
+        };
+        if let Some(progress) = progress {
+            self.record.panel.install_progress = Some(progress);
+        }
+        if let Some(result) = result {
+            self.record.install = None;
+            match result {
+                Ok(dir) => {
+                    self.record.panel.status_line =
+                        format!("Engine transkrip lokal terpasang di {dir}.");
+                }
+                Err(error) if error.contains("cancelled") => {
+                    self.record.panel.status_line =
+                        "Install engine dibatalkan. Tidak ada yang terpasang.".to_string();
+                }
+                Err(error) => {
+                    self.record.panel.status_line = format!("Install engine gagal: {error}");
+                }
+            }
+            // Engine truth refreshes on the next sync from disk.
+            self.record.synced_segments = usize::MAX;
+        }
+    }
+
     /// Stop recorder + transcript session + panel together. Every leave,
     /// disconnect, call error and plugin-off path goes through here.
     pub fn stop_record_session(&mut self, reason: voice::record::StopReason) {
@@ -1659,13 +2007,17 @@ impl RustCord {
             voice::record::StopReason::LeftVoice => voice::record::live_on_voice_left(),
             other => voice::record::stop_live(other),
         };
-        if let Ok(files) = files {
-            for file in files {
-                if !self.record.finished.iter().any(|f| f.path == file.path) {
-                    self.record.finished.push(file);
+        let stopped_files: Vec<voice::record::RecordedFile> = match files {
+            Ok(files) => {
+                for file in &files {
+                    if !self.record.finished.iter().any(|f| f.path == file.path) {
+                        self.record.finished.push(file.clone());
+                    }
                 }
+                files
             }
-        }
+            Err(_) => Vec::new(),
+        };
         self.record.session.on_voice_left();
         self.record.panel.on_voice_left();
         if was_recording || was_noting {
@@ -1682,6 +2034,13 @@ impl RustCord {
                 _ => "Keluar voice: rekaman dan noting berhenti. File tetap lokal.".to_string(),
             };
         }
+        // Record & transcribe survives leaving voice and plugin-off:
+        // the batch runs on the finished per-participant files.
+        if was_recording {
+            self.maybe_start_auto_transcribe(&stopped_files);
+        } else if self.record.panel.auto_transcribe {
+            self.record.panel.auto_transcribe = false;
+        }
     }
 
     /// Bring the panel in line with the roster, the engine setting, the
@@ -1690,6 +2049,8 @@ impl RustCord {
         use crate::ui::record_panel::{PanelParticipant, RecordingView, SourceChoice};
         use rencord::plugins::meeting_transcript as mt;
         self.poll_record_import();
+        self.poll_engine_install();
+        self.poll_auto_transcribe();
         // Roster, keeping each person's noted checkbox.
         let roster = self.record_roster();
         let noted: std::collections::HashMap<u64, bool> = self
@@ -1715,7 +2076,9 @@ impl RustCord {
             .map(|(user_id, name)| voice::record::Participant { user_id: *user_id, name: name.clone() })
             .collect();
         voice::record::set_live_participants(&live_people);
-        // Engine truth from the setting; empty paths are NoEngine.
+        // Engine truth: in-app installed engine first, then the
+        // settings paths, then no engine. The install summary and
+        // consent text always name the real folder.
         let settings = self.rencord.enabled(mt::ID).map(|p| p.settings.clone());
         if let Some(settings) = &settings {
             if !self.record.seeded_keywords {
@@ -1724,7 +2087,12 @@ impl RustCord {
                     self.record.panel.keywords = settings.text("keywords");
                 }
             }
-            self.record.panel.engine = mt::engine_from_settings(settings).status();
+        }
+        self.record.panel.engine = Self::resolve_engine(settings.as_ref()).status();
+        if let Some(dir) = Self::whisper_dir() {
+            self.record.panel.install_dir = dir.display().to_string();
+            self.record.panel.install_consent_text =
+                rencord::plugins::whisper_install::InstallPlan::new(dir).consent_text();
         }
         // Recorder truth: the indicator follows the live recorder, so a
         // lifecycle stop or a disk error shows up here even if the panel
@@ -1747,7 +2115,7 @@ impl RustCord {
             });
             self.ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.record.panel.recording.is_some() || self.record.panel.start_pending {
-            for file in status.files {
+            for file in status.files.clone() {
                 if !self.record.finished.iter().any(|f| f.path == file.path) {
                     self.record.finished.push(file);
                 }
@@ -1761,7 +2129,15 @@ impl RustCord {
             let note = voice::record::live_last_error()
                 .map(|e| format!("Rekaman berhenti: {e}"))
                 .unwrap_or_else(|| "Rekaman berhenti.".to_string());
+            let stopped: Vec<voice::record::RecordedFile> = self
+                .record
+                .finished
+                .iter()
+                .filter(|f| status.files.iter().any(|sf| sf.path == f.path))
+                .cloned()
+                .collect();
             self.record.panel.recording_stopped(names, note);
+            self.maybe_start_auto_transcribe(&stopped);
         }
         self.record.panel.transcript_on = self.record.session.is_on();
         // Segments/alerts/summary, only when they changed.
@@ -1772,8 +2148,13 @@ impl RustCord {
             self.record.panel.segments = self.record.session.segments().to_vec();
             self.record.panel.alerts = self.record.session.alerts().to_vec();
             self.record.panel.summary = self.record.session.summary();
+            self.record.panel.timeline = self.record.session.speaker_timeline();
+            self.record.panel.recap = self.record.session.recap();
         }
-        if self.record.import_rx.is_some() {
+        if self.record.import_rx.is_some()
+            || self.record.auto_rx.is_some()
+            || self.record.install.is_some()
+        {
             self.ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
@@ -1888,9 +2269,9 @@ impl RustCord {
             }
             PanelAction::StopRecording => match voice::record::stop_live(voice::record::StopReason::Manual) {
                 Ok(files) => {
-                    for file in files {
+                    for file in &files {
                         if !self.record.finished.iter().any(|f| f.path == file.path) {
-                            self.record.finished.push(file);
+                            self.record.finished.push(file.clone());
                         }
                     }
                     let names: Vec<String> = self
@@ -1908,8 +2289,12 @@ impl RustCord {
                     self.record
                         .panel
                         .recording_stopped(names, format!("Rekaman tersimpan lokal{where_}."));
+                    // Stop & transcribe: batch the per-participant
+                    // files from this recording right away.
+                    self.maybe_start_auto_transcribe(&files);
                 }
                 Err(error) => {
+                    self.record.panel.auto_transcribe = false;
                     let names = self.record.panel.finished_files.clone();
                     self.record.panel.recording_stopped(names, format!("Rekaman gagal ditutup rapi: {error}"));
                 }
@@ -1942,7 +2327,7 @@ impl RustCord {
                     self.record.panel.status_line = "Plugin MeetingTranscript belum nyala.".to_string();
                     return;
                 };
-                let engine = mt::engine_from_settings(&settings);
+                let engine = Self::resolve_engine(Some(&settings));
                 if let mt::EngineStatus::Unavailable { reason } = engine.status() {
                     self.record.panel.engine = mt::EngineStatus::Unavailable { reason: reason.clone() };
                     self.record.panel.status_line = reason;
@@ -1986,8 +2371,15 @@ impl RustCord {
                 // poll reports it instead of hanging.
             }
             PanelAction::DeleteAll => {
-                // An import still running must not resurrect deleted notes.
+                // An import or auto batch still running must not
+                // resurrect deleted notes; dropping the receivers
+                // discards their results. The engine install is not
+                // cancelled and the installed engine is not deleted:
+                // it is not recordings or notes.
                 self.record.import_rx = None;
+                self.record.auto_rx = None;
+                self.record.auto_queue.clear();
+                self.record.panel.auto_transcribe = false;
                 if voice::record::live_status().recording {
                     if let Ok(files) = voice::record::stop_live(voice::record::StopReason::Manual) {
                         for file in files {
@@ -2008,12 +2400,26 @@ impl RustCord {
                         if let Some(notes) = self.record.notes.take() {
                             let _ = std::fs::remove_file(notes);
                         }
-                        self.record.panel.status_line =
-                            format!("Dihapus: {removed} file rekaman, {removed_notes} segmen catatan.");
+                        self.record.panel.status_line = format!(
+                            "Dihapus: {removed} file rekaman, {removed_notes} segmen catatan. Engine transkrip lokal tidak dihapus."
+                        );
                     }
                     Err(error) => {
-                        self.record.panel.status_line = format!("Hapus gagal sebagian: {error}");
+                        self.record.panel.status_line = format!(
+                            "Hapus gagal sebagian: {error} Engine transkrip lokal tidak dihapus."
+                        );
                     }
+                }
+            }
+            PanelAction::InstallEngine => {
+                // Emitted only by the panel's confirm click on the
+                // full consent text.
+                self.start_engine_install();
+            }
+            PanelAction::CancelInstall => {
+                if let Some(job) = &self.record.install {
+                    job.cancel.cancel();
+                    self.record.panel.status_line = "Membatalkan install engine...".to_string();
                 }
             }
             PanelAction::SaveNotes => {
@@ -2577,6 +2983,8 @@ impl RustCord {
     /// Drives rejoins and the join timeout; cheap, runs every frame.
     pub fn voice_tick(&mut self) {
         self.poll_record_import();
+        self.poll_engine_install();
+        self.poll_auto_transcribe();
         let now = Instant::now();
         // Send at the channel's bitrate, as Discord clients do; it can change mid-call.
         if let Some(v) = self.voice.as_ref() {

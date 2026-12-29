@@ -32,7 +32,7 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.12",
+    version: "0.4.62-fork.13",
     date: (2026, 12, 29),
     sections: &[
         Section {
@@ -40,8 +40,9 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
             changes: &[
                 ("Receive mixer.", "People are levelled automatically, with EQ, pan, focus mix and per-person denoise."),
                 ("Record audio.", "Record yourself, the room, or each person separately, only when you start it."),
-                ("Meeting transcript.", "Chosen speakers are noted with timestamps; summaries are marked as machine-made."),
+                ("Meeting transcript, installable in-app.", "With your consent it downloads the local engine (199 MB), then records and transcribes per speaker in one click."),
                 ("Harmonizer and ambience scenes.", "Sing in harmony, or mix rain, cafe and lo-fi under your voice."),
+                ("Speaker timeline and call recap.", "Talk share, turns, overlap, silence gaps, decisions, tasks and questions, all local."),
             ],
         },
         Section {
@@ -54,7 +55,6 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
             kind: Kind::Improved,
             changes: &[
                 ("Translation with a privacy gate.", "Nothing is sent to a translation service until you opt in by name."),
-                ("FakeNitro stickers, lightly adjusted.", "What already worked stays; limits are stated plainly."),
             ],
         },
     ],

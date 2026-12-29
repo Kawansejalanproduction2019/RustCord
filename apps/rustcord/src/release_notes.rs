@@ -32,7 +32,7 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.11",
+    version: "0.4.62-fork.12",
     date: (2026, 12, 29),
     sections: &[
         Section {
@@ -42,6 +42,12 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
                 ("Record audio.", "Record yourself, the room, or each person separately, only when you start it."),
                 ("Meeting transcript.", "Chosen speakers are noted with timestamps; summaries are marked as machine-made."),
                 ("Harmonizer and ambience scenes.", "Sing in harmony, or mix rain, cafe and lo-fi under your voice."),
+            ],
+        },
+        Section {
+            kind: Kind::Fixed,
+            changes: &[
+                ("Loud endings stay whole.", "Echo cancellation no longer cuts a word's last consonant or blasts wind after it."),
             ],
         },
         Section {

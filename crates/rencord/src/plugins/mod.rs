@@ -20,6 +20,7 @@ pub mod message_filter;
 pub mod message_logger;
 pub mod message_select;
 pub mod meeting_transcript;
+pub mod whisper_install;
 pub mod mic_soundboard;
 pub mod volume_booster;
 pub mod voice_effects;

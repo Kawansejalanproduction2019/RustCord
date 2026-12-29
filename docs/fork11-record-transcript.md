@@ -2,8 +2,11 @@
 
 Status: kode inti + panel + wiring integrasi akhir selesai dan teruji
 synthetic (live tap di media loop, panel di call view, lifecycle
-leave/disconnect/error/plugin-off, setting whisper-cli+model). Belum ada
-bukti live lawan Discord asli. Versi tidak diubah, tidak ada upload.
+leave/disconnect/error/plugin-off, setting whisper-cli+model). Fork.13
+menambah install engine in-app atas persetujuan eksplisit, tombol
+Record & transcribe, pencarian transkrip, pertanyaan/timeline/rekap di
+panel. Belum ada bukti live lawan Discord asli, dan unduhan engine asli
+belum pernah dijalankan. Tidak ada upload.
 
 ## Yang dibangun
 
@@ -11,7 +14,10 @@ bukti live lawan Discord asli. Versi tidak diubah, tidak ada upload.
 | --- | --- |
 | `crates/voice/src/record.rs` (baru) | `Recorder`: manual start saja, sumber Sendiri/Room/Terpisah per peserta, WAV PCM16 48 kHz mono lokal, nama `rapat-<channel>-<tag>[-<peserta>]-<YYYYMMDD-HHMMSS>.wav`, padding silence agar file per-peserta sejajar sample, late joiner dibuat saat frame pertama, stop otomatis `on_voice_left()`, plafon ukuran anti-overflow WAV, hapus file sekali klik. |
 | `crates/rencord/src/plugins/meeting_transcript.rs` (baru, terdaftar di `plugins/mod.rs`, off by default) | `Session`: manual on, filter peserta, atribusi dari stream pemilik (bukan tebakan), segment timestamp per pembicara, ringkasan keputusan/tugas ditandai mesin, keyword alert termasuk nama sendiri, ekspor markdown, hapus semua. Gerbang STT sebagai data (`STT_GATE`), trait `SttEngine`, `NoEngine` jujur, `ExternalWhisperCpp`, impor file WAV (downmix + resample 48k→16k lokal). |
-| `apps/rustcord/src/ui/record_panel.rs` (baru, terdaftar di `ui/mod.rs`) | Panel: indikator titik merah hanya menyala setelah koordinator konfirmasi rekaman jalan, pilihan sumber terkunci saat merekam, toggle noting manual, checkbox peserta, keyword, impor file + pilih pembicara, status engine selalu terlihat, ringkasan + transkrip, hapus sekali klik. Semua klik keluar sebagai `PanelAction`; panel tidak pernah memalsukan state. |
+| `apps/rustcord/src/ui/record_panel.rs` (baru, terdaftar di `ui/mod.rs`) | Panel: indikator titik merah hanya menyala setelah koordinator konfirmasi rekaman jalan, pilihan sumber terkunci saat merekam, toggle noting manual, checkbox peserta, keyword, impor file + pilih pembicara, status engine selalu terlihat, ringkasan (keputusan/tugas/pertanyaan) + rekap panggilan + timeline per pembicara + transkrip dengan pencarian, hapus sekali klik. Semua klik keluar sebagai `PanelAction`; panel tidak pernah memalsukan state. |
+| `crates/rencord/src/plugins/whisper_install.rs` | Inti install engine opt-in: plan ter-pin (whisper.cpp b5907 zip 9.168.428 byte dari GitHub + model small q5_1 190.085.487 byte dari Hugging Face, total 199.253.915 byte, MIT, SHA-256 ter-pin), teks persetujuan, token consent hanya dari konfirmasi user, unduh ke `.part` dengan plafon ukuran + verifikasi hash, allowlist ekstrak `Release/whisper-cli.exe` + `*.dll`, manifest terakhir sebagai penanda terpasang, batal/error membersihkan staging. |
+| `apps/rustcord/src/whisper_wire.rs` (baru, terdaftar di `main.rs`) | Wiring app untuk inti di atas: transport reqwest (runtime current-thread, streaming per chunk ke sink, cek batal tiap chunk, error polos tanpa URL) dan pembaca ZIP minimal (EOCD + central directory, stored + deflate via flate2, hanya entry ter-plan ke `part_dest`, verifikasi ukuran persis; zip64/enkripsi/metode lain ditolak jujur). |
+| `apps/rustcord/src/voice_call.rs` (koordinator) | Resolusi engine: terpasang in-app di `<config>/whisper` dulu, lalu path setting, lalu `NoEngine`. Install jalan di thread kerja dengan progress bersama + tombol batal, dipoll saat panel digambar. Record & transcribe: stop manual, keluar voice, maupun plugin dimatikan memicu batch `transcribe_files` atas file per-peserta dari rekaman itu saja; hasil masuk sesi (noting dinyalakan lagi terlihat bila sempat berhenti), kegagalan per file dilaporkan apa adanya. |
 
 Privasi: tidak ada auto-start di API mana pun (`start_manual` satu-satunya
 pintu, dinamai untuk klik eksplisit), keluar voice selalu menghentikan
@@ -46,10 +52,12 @@ Konsekuensi jujur yang sudah masuk kode:
   menjalankannya lokal penuh (argumen tetap, tanpa shell), bahasa `id`.
   File per-peserta = atribusi pasti; file room dicatat atas pembicara yang
   user pilih di panel, dan itu terlihat di UI.
-- Live per-peserta menunggu keputusan produk: unduh model small opsional
-  (±190 MB q5_1) atas persetujuan user, atau tetap impor-file saja.
-  `Session::ingest` sudah siap menerima teks per stream kapan pun engine
-  live diputuskan.
+- Keputusan produk diambil (fork.13): model small q5_1 diunduh opsional
+  in-app, hanya sesudah user membaca teks persetujuan penuh (199 MB,
+  sumber GitHub + Hugging Face, MIT, folder tujuan) dan mengklik
+  Confirm download. Klik Install pertama hanya menampilkan teks itu;
+  tidak ada unduhan diam-diam. Transkrip tetap batch sesudah rekaman
+  berhenti (Record & transcribe) atau impor file, bukan live per stream.
 
 ## Wiring koordinator (sudah disambungkan; catatan persisnya)
 
@@ -97,8 +105,8 @@ Yang disambungkan pada integrasi akhir:
    - Peserta panel disinkronkan dari roster voice (nama + id);
      `panel.segments/alerts/summary` disegarkan dari `session` tiap ada
      ingest baru.
-5. **Setting engine** (belum ada UI-nya): dua path opsional
-   (whisper-cli, model ggml) di setting plugin/app; kosong = `NoEngine`.
+5. **Setting engine**: dua path opsional (whisper-cli, model ggml) di
+   setting plugin; kosong = `NoEngine` kecuali engine in-app terpasang.
    Jangan unduh model diam-diam.
 
 ## Bukti test (synthetic, host ini)
@@ -137,3 +145,59 @@ Yang disambungkan pada integrasi akhir:
   ada peringatan sisa disk selain plafon per file.
 - Nama peserta dari Discord masuk nama file sesudah sanitasi; dua peserta
   bernama sama dibedakan suffix tabrakan, bukan id.
+
+## Fork.13 — install engine, Record & transcribe, panel lengkap
+
+- **Install dua langkah.** Bila engine tidak tersedia, panel menampilkan
+  ringkasan (199 MB / 199253915 bytes, whisper.cpp dari GitHub + model
+  small q5_1 dari Hugging Face, MIT, folder `<config>/whisper`) dan
+  tombol Install. Klik itu hanya menampilkan teks persetujuan penuh
+  dari `InstallPlan::consent_text`; tombol Confirm download adalah
+  satu-satunya jalur yang memanggil `grant_consent()` dan memulai
+  unduhan, Batal tidak mengunduh apa pun. Progress bar menampilkan
+  persen, MB terunduh/total, dan state (mengunduh/memverifikasi/
+  mengekstrak/memasang/selesai/dibatalkan/gagal + alasan). Tombol
+  Cancel install membatalkan lewat `CancelFlag`; staging `.part`
+  dibersihkan inti install.
+- **Resolusi engine** di koordinator: engine in-app terpasang
+  (manifest + ukuran terverifikasi `is_installed`) menang, lalu path
+  whisper-cli + model dari setting plugin, lalu `NoEngine` jujur.
+  Impor file memakai resolusi yang sama.
+- **Record & transcribe** satu klik: sumber dipaksa terpisah per
+  peserta, noting dinyalakan, flag auto dipasang; tombol stop menjadi
+  "Stop & transcribe". Stop manual, keluar voice, dan plugin
+  dimatikan sama-sama menjalankan batch `transcribe_files` di thread
+  kerja atas file per-peserta (`user_id` Some) dari rekaman yang baru
+  berhenti itu saja — bukan semua file lama. Batch kedua antre di
+  belakang batch yang jalan. Hasil di-ingest ke sesi (noting
+  dinyalakan lagi dengan config yang sama bila keluar voice sempat
+  mematikannya); status menyebut jumlah segmen dan kegagalan per file
+  (nama + file + alasan). Flag auto selalu dibersihkan sesudah stop,
+  termasuk saat start gagal atau tidak ada file per peserta.
+- **Panel**: pencarian transkrip memfilter segmen yang ditampilkan
+  (contains case-insensitive pada teks/nama + hitungan cocok; pencarian
+  word-ish inti tetap yang dipakai markdown), ringkasan menampilkan
+  pertanyaan selain keputusan/tugas, baris rekap (durasi, peserta,
+  total bicara, overlap, jeda hening panjang, hitungan
+  keputusan/tugas/pertanyaan, kata kunci teratas), dan baris timeline
+  per pembicara (detik bicara, persen, giliran, terpanjang, overlap).
+  `SaveNotes` markdown sudah memuat rekap/timeline/pertanyaan dari inti.
+- **DeleteAll** membatalkan impor dan batch auto yang jalan (hasilnya
+  dibuang, tidak menghidupkan catatan terhapus) tetapi tidak
+  membatalkan install dan tidak menghapus engine terpasang; status
+  mengatakannya eksplisit. Menghapus folder `<config>/whisper` adalah
+  cara melepas engine.
+
+Bukti fork.13 (synthetic, host ini): `cargo test -p rencord --
+meeting_transcript whisper_install` 26/26 lolos. Test unit
+`whisper_wire` 3/3 lolos lewat harness crate terpisah yang meng-include
+file aslinya (zip synthetic stored + deflate hanya entry ter-plan,
+penolakan enkripsi/metode 12/zip64/ukuran bohong, transport batal
+tanpa jaringan). Test panel (dua klik install, Record & transcribe,
+search) ada di file-nya tetapi belum ter-compile di dalam app karena
+`cargo check -p rustcord` di host Linux ini berhenti di build script
+`gdk-sys` (`gdk-3.0` tidak ada) sebelum mencapai kode app; keempat file
+yang disentuh lolos parse rustfmt.
+Belum terbukti: unduhan asli 199 MB dari GitHub/Hugging Face, ekstrak
+zip rilis asli, whisper-cli hasil install benar-benar mentranskrip,
+dan seluruh alur di Discord asli. Itu butuh build Windows + klik nyata.

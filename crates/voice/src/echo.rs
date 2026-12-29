@@ -18,7 +18,10 @@
 //! control, that tail is a blast of wind at the end of a sentence. So for a short
 //! window after the reference or your own loud voice stops, quiet frames that are
 //! neither voiced nor sibilant are ducked by 12 dB; a voiced frame (your next word)
-//! releases the duck within 5 ms, so your voice is never cut.
+//! releases the duck within 5 ms, so your voice is never cut. Your own ending gets
+//! an 80 ms hangover first and the duck fades in over about 100 ms: a word's last
+//! consonant and breath decay below the voiced test while they are still the word,
+//! and ducking them at once cuts the ending off before the wind blast it prevents.
 use crate::Frame;
 use sonora::config::{EchoCanceller, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
@@ -35,15 +38,22 @@ const REFERENCE_HOLD: u64 = 15;
 /// once a syllable gap is over (120 ms) and covers the echo delay plus the room's
 /// decay (600 ms).
 const REFERENCE_TAIL: std::ops::RangeInclusive<u64> = 6..=30;
-/// The suppressor-release tail after your own loud voice stops, in frames (500 ms:
-/// the send gate's hold, and long enough for the denoiser to settle on the ducked
-/// room instead of swelling when the duck releases).
-const OWN_TAIL: u16 = 25;
+/// Hangover after your own loud voice before any ducking, in frames (80 ms): the
+/// word's unvoiced ending and breath decay through the tail ceiling while they are
+/// still speech, and they go out whole.
+const OWN_HANGOVER: u16 = 4;
+/// The suppressor-release tail after your own loud voice stops, in frames (620 ms
+/// including the hangover: the send gate's hold, and long enough for the denoiser
+/// to settle on the ducked room instead of swelling when the duck releases).
+const OWN_TAIL: u16 = 31;
 /// Only frames quieter than this are ducked: louder than that is a voice or an echo
 /// as loud as one, and ducking it would cut speech.
 const TAIL_CEILING_DB: f32 = -38.0;
-/// The duck itself: -12 dB, ramped over 5 ms so it never clicks.
+/// The duck itself: -12 dB. It fades in at most about 3 dB per frame (reaching
+/// full depth in about 100 ms) so an ending is lowered, never chopped, and each
+/// frame's gain change is ramped over 5 ms so it never clicks.
 const DUCK: f32 = 0.25;
+const DUCK_ATTACK: f32 = 0.7;
 const DUCK_RAMP: usize = 240;
 
 pub(crate) struct Canceller {
@@ -132,18 +142,20 @@ impl Canceller {
         // plosive burst (all its energy in one slice), in the window after the far
         // end or your own voice stopped.
         let in_tail = reference_age.is_some_and(|age| REFERENCE_TAIL.contains(&age))
-            || (1..=OWN_TAIL).contains(&self.own_loud_age);
+            || (OWN_HANGOVER + 1..=OWN_TAIL).contains(&self.own_loud_age);
         let target = if in_tail && !voiced && low > 0.15 && crest < 0.6 && level < TAIL_CEILING_DB {
             DUCK
         } else {
             1.0
         };
-        // Attack in 5 ms. Release in 5 ms for your voice, but slowly (about
-        // 350 ms) into silence, so the room does not swell back in one frame when
-        // the tail window ends.
+        // Attack fades over about 100 ms. Release in 5 ms for your voice, but
+        // slowly (about 700 ms) into silence, so the room does not swell back
+        // when the tail window ends: that swell is the wind blast returning.
         let own_voice = voiced && level > TAIL_CEILING_DB;
-        let target = if target > self.duck && !own_voice {
-            target.min(self.duck * 1.08)
+        let target = if target < self.duck {
+            target.max(self.duck * DUCK_ATTACK)
+        } else if target > self.duck && !own_voice {
+            target.min(self.duck * 1.04)
         } else {
             target
         };
@@ -307,5 +319,52 @@ mod tests {
         }
         let kept_db = 10.0 * (kept / spoken).log10();
         assert!(kept_db.abs() < 1.0, "your voice changed by {kept_db:.1} dB");
+    }
+
+    #[test]
+    fn a_loud_ending_is_not_cut_and_the_wind_after_it_is_ducked() {
+        // A loud voiced ending, then its unvoiced decay (the last consonant and
+        // breath, low noise at about -39 dBFS) for 100 ms, then only room wind.
+        // The decay is still the word: it must go out whole. The wind after it
+        // must be ducked, and must not swell back when the tail window ends.
+        let mut canceller = Canceller::default();
+        let mut seed = 7u32;
+        let mut last = 0.0f32;
+        let mut wind = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let white = seed as i32 as f32 / i32::MAX as f32;
+            last += 0.08 * (white - last);
+            last * 0.045
+        };
+        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        for k in 0..90usize {
+            let mut frame = [0.0f32; 960];
+            for (i, sample) in frame.iter_mut().enumerate() {
+                let t = (k * 960 + i) as f32 / 48_000.0;
+                let amp = if k < 50 {
+                    0.20
+                } else if k < 55 {
+                    0.20 * 0.72f32.powi((k - 50) as i32)
+                } else {
+                    0.0
+                };
+                let phase = std::f32::consts::TAU * 180.0 * t;
+                *sample = amp * (phase.sin() + 0.6 * (2.0 * phase).sin() + 0.4 * (3.0 * phase).sin()) / 1.4
+                    + if k >= 50 { wind() * if k < 60 { 2.2 } else { 1.0 } } else { 0.0 };
+            }
+            inputs.extend_from_slice(&frame);
+            canceller.played(&[0.0; 960]);
+            canceller.capture(&mut frame);
+            outputs.extend_from_slice(&frame);
+        }
+        let delta = |a: usize, b: usize| {
+            energy_db(&outputs[a * 960..b * 960]) - energy_db(&inputs[a * 960..b * 960])
+        };
+        // The unvoiced ending, 100-200 ms after the loud part: whole, not cut.
+        assert!(delta(55, 60) > -3.0, "the ending was cut by {:.1} dB", delta(55, 60));
+        // The wind 300-500 ms after: ducked hard.
+        assert!(delta(65, 75) < -8.0, "the wind is only {:.1} dB down", delta(65, 75));
+        // And no swell back as the window ends.
+        assert!(delta(75, 90) < -6.0, "the wind swelled back to {:.1} dB", delta(75, 90));
     }
 }

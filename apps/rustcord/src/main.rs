@@ -29,6 +29,7 @@ mod tray;
 mod typing_signal;
 mod voice_call;
 mod voice_message;
+mod whisper_wire;
 mod camera;
 mod golive;
 mod gpu_use;

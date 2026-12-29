@@ -22,9 +22,10 @@ use super::button::{Button, Look, Size};
 use crate::style::{medium, Theme};
 use eframe::egui::{self, vec2, Color32, RichText, ScrollArea, Sense, Ui};
 use rencord::plugins::meeting_transcript::{
-    timestamp, EngineStatus, KeywordAlert, Mark, Participant, ParticipantFilter, Segment, Summary,
-    NO_ENGINE_MESSAGE,
+    timestamp, CallRecap, EngineStatus, KeywordAlert, Mark, Participant, ParticipantFilter,
+    Segment, SpeakerTimeline, Summary, NO_ENGINE_MESSAGE,
 };
+use rencord::plugins::whisper_install::{ArtifactId, InstallState, Progress};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -89,6 +90,12 @@ pub enum PanelAction {
     DeleteAll,
     /// Save the notes as markdown next to the recordings.
     SaveNotes,
+    /// The user confirmed the full consent text: download and install
+    /// the local transcription engine. Only ever emitted from the
+    /// confirm click, never from the first Install click.
+    InstallEngine,
+    /// Cancel the engine install in flight.
+    CancelInstall,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +116,25 @@ pub struct RecordPanel {
     pub segments: Vec<Segment>,
     pub alerts: Vec<KeywordAlert>,
     pub summary: Summary,
+    /// Per-speaker timeline and whole-call recap, from the session.
+    pub timeline: Vec<SpeakerTimeline>,
+    pub recap: CallRecap,
+    /// Transcript search text; filters the displayed segments only.
+    pub search: String,
+    /// Engine install progress from the coordinator, while installing
+    /// and after it finishes or fails (so the outcome stays visible).
+    pub install_progress: Option<Progress>,
+    /// Full consent text for the in-app engine install, built by the
+    /// coordinator from the install plan. Shown before any download.
+    pub install_consent_text: String,
+    /// Folder the engine installs into, for the summary line.
+    pub install_dir: String,
+    /// First Install click happened; the full consent text is showing
+    /// and nothing has downloaded yet.
+    pub consent_pending: bool,
+    /// Record & transcribe was chosen: when this recording stops, the
+    /// per-participant files are transcribed without another click.
+    pub auto_transcribe: bool,
     /// Last thing that happened, in plain words ("Saved 2 files", an error).
     pub status_line: String,
     /// Finished recording files, for display and delete.
@@ -132,6 +158,14 @@ impl Default for RecordPanel {
             segments: Vec::new(),
             alerts: Vec::new(),
             summary: Summary::default(),
+            timeline: Vec::new(),
+            recap: CallRecap::default(),
+            search: String::new(),
+            install_progress: None,
+            install_consent_text: String::new(),
+            install_dir: String::new(),
+            consent_pending: false,
+            auto_transcribe: false,
             status_line: String::new(),
             finished_files: Vec::new(),
         }
@@ -188,7 +222,97 @@ impl RecordPanel {
     pub fn recording_failed(&mut self, reason: String) {
         self.start_pending = false;
         self.recording = None;
+        self.auto_transcribe = false;
         self.status_line = reason;
+    }
+
+    /// One click: record one file per participant with noting on, and
+    /// transcribe those files as soon as the recording stops. Refuses
+    /// honestly when there is no engine to transcribe with.
+    pub fn press_record_and_transcribe(&mut self) -> Vec<PanelAction> {
+        if self.recording.is_some() || self.start_pending {
+            return Vec::new();
+        }
+        if let EngineStatus::Unavailable { reason } = &self.engine {
+            self.status_line = reason.clone();
+            return Vec::new();
+        }
+        self.source = SourceChoice::PerParticipant;
+        self.auto_transcribe = true;
+        let mut actions = Vec::new();
+        if !self.transcript_on {
+            self.transcript_on = true;
+            actions.push(PanelAction::StartTranscript {
+                filter: self.filter(),
+                keywords: self.keyword_list(),
+            });
+        }
+        if let Some(action) = self.press_start_recording() {
+            actions.push(action);
+        }
+        actions
+    }
+
+    /// The stop button says what stopping will do.
+    pub fn stop_label(&self) -> &'static str {
+        if self.auto_transcribe {
+            "Stop & transcribe"
+        } else {
+            "Stop recording"
+        }
+    }
+
+    /// First Install click: show the full consent text. Downloads
+    /// nothing and returns no action.
+    pub fn press_install_request(&mut self) {
+        if !self.install_busy() {
+            self.consent_pending = true;
+        }
+    }
+
+    /// Confirm click on the consent text: the only path that asks the
+    /// coordinator to download.
+    pub fn press_install_confirm(&mut self) -> Option<PanelAction> {
+        if !self.consent_pending || self.install_busy() {
+            return None;
+        }
+        self.consent_pending = false;
+        Some(PanelAction::InstallEngine)
+    }
+
+    pub fn press_install_batal(&mut self) {
+        self.consent_pending = false;
+    }
+
+    /// An install is actually running (not done, failed or cancelled).
+    pub fn install_busy(&self) -> bool {
+        matches!(
+            self.install_progress.as_ref().map(|p| &p.state),
+            Some(
+                InstallState::AwaitingConsent
+                    | InstallState::Downloading { .. }
+                    | InstallState::Verifying { .. }
+                    | InstallState::Extracting
+                    | InstallState::Installing
+            )
+        )
+    }
+
+    /// Segments the search field lets through: a plain case-insensitive
+    /// contains on the text or the speaker name, for display only. (The
+    /// core's word-ish `Session::search` backs the saved markdown.)
+    pub fn visible_segments(&self) -> Vec<&Segment> {
+        let query = self.search.trim().to_lowercase();
+        if query.is_empty() {
+            return self.segments.iter().collect();
+        }
+        self.segments
+            .iter()
+            .filter(|segment| {
+                segment.text.to_lowercase().contains(&query)
+                    || segment.name.to_lowercase().contains(&query)
+            })
+            .collect()
     }
 
     pub fn press_stop_recording(&mut self) -> Option<PanelAction> {
@@ -247,8 +371,14 @@ impl RecordPanel {
         self.segments.clear();
         self.alerts.clear();
         self.summary = Summary::default();
+        self.timeline.clear();
+        self.recap = CallRecap::default();
+        self.search.clear();
+        self.auto_transcribe = false;
         self.finished_files.clear();
-        self.status_line = "Rekaman dan catatan dihapus.".to_string();
+        // The installed engine is not recordings or notes; it stays.
+        self.status_line =
+            "Rekaman dan catatan dihapus. Engine transkrip lokal tetap terpasang.".to_string();
         PanelAction::DeleteAll
     }
 
@@ -340,7 +470,7 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
 
     ui.horizontal(|ui| {
         if panel.recording.is_some() || panel.start_pending {
-            if Button::new(Look::Critical, tr("Stop recording"))
+            if Button::new(Look::Critical, tr(panel.stop_label()))
                 .size(Size::Sm)
                 .show(ui, t)
                 .clicked()
@@ -371,6 +501,33 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
             actions.push(panel.press_toggle_transcript());
         }
     });
+    if panel.recording.is_none() && !panel.start_pending {
+        ui.add_space(4.0);
+        let ready = matches!(panel.engine, EngineStatus::Ready { .. });
+        if Button::new(Look::Primary, tr("Record & transcribe"))
+            .size(Size::Sm)
+            .enabled(ready)
+            .show(ui, t)
+            .clicked()
+        {
+            actions.extend(panel.press_record_and_transcribe());
+        }
+        ui.label(
+            RichText::new(tr(
+                "Separate file per participant, noting on; stopping transcribes them locally.",
+            ))
+            .font(medium(12.0))
+            .color(t.text_muted),
+        );
+    } else if panel.auto_transcribe {
+        ui.label(
+            RichText::new(tr(
+                "Stopping will transcribe each participant file locally.",
+            ))
+            .font(medium(12.0))
+            .color(t.text_muted),
+        );
+    }
     ui.add_space(6.0);
 
     // Engine truth, always visible.
@@ -390,6 +547,7 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
             );
         }
     }
+    install_section(ui, t, panel, &mut actions);
     ui.add_space(6.0);
 
     // Who gets noted.
@@ -503,7 +661,10 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
     }
 
     // Machine-marked summary.
-    if !panel.summary.decisions.is_empty() || !panel.summary.tasks.is_empty() {
+    if !panel.summary.decisions.is_empty()
+        || !panel.summary.tasks.is_empty()
+        || !panel.summary.questions.is_empty()
+    {
         ui.add_space(6.0);
         ui.label(
             RichText::new(tr("Summary (machine-marked, check it)"))
@@ -515,6 +676,19 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
                 RichText::new(format!(
                     "{} {} {}: {}",
                     tr("Decision"),
+                    timestamp(segment.start),
+                    segment.name,
+                    segment.text
+                ))
+                .font(medium(12.0))
+                .color(t.text_normal),
+            );
+        }
+        for segment in &panel.summary.questions {
+            ui.label(
+                RichText::new(format!(
+                    "{} {} {}: {}",
+                    tr("Question"),
                     timestamp(segment.start),
                     segment.name,
                     segment.text
@@ -546,15 +720,96 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
         }
     }
 
-    // The transcript itself.
+    // Whole-call recap and per-speaker timeline, from the session.
+    if panel.recap.segment_count > 0 {
+        ui.add_space(6.0);
+        let recap = &panel.recap;
+        let keywords = if recap.top_keywords.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " {}: {}",
+                tr("Top keywords"),
+                recap
+                    .top_keywords
+                    .iter()
+                    .map(|(word, count)| format!("{word} ({count}x)"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} {:.0}s, {} {}, {} {:.0}s, {} {:.0}s, {} {}, {} {}, {} {}, {} {}.{}",
+                tr("Recap: duration"),
+                recap.duration_seconds,
+                recap.participant_count,
+                tr("participants"),
+                tr("total talk"),
+                recap.total_talk_seconds,
+                tr("overlap"),
+                recap.overlap_seconds,
+                recap.silence_gaps.len(),
+                tr("long silence gaps"),
+                recap.decision_count,
+                tr("decisions"),
+                recap.task_count,
+                tr("tasks"),
+                recap.question_count,
+                tr("questions"),
+                keywords,
+            ))
+            .font(medium(12.0))
+            .color(t.text_muted),
+        );
+        for row in &panel.timeline {
+            ui.label(
+                RichText::new(format!(
+                    "{}: {:.0}s ({:.1}%), {} {}, {} {:.0}s, {} {:.0}s",
+                    row.name,
+                    row.talk_seconds,
+                    row.talk_share * 100.0,
+                    row.turn_count,
+                    tr("turns"),
+                    tr("longest"),
+                    row.longest_turn_seconds,
+                    tr("overlap"),
+                    row.overlap_seconds,
+                ))
+                .font(medium(12.0))
+                .color(t.text_normal),
+            );
+        }
+    }
+
+    // The transcript itself, filtered by the search field.
     if !panel.segments.is_empty() {
         ui.add_space(6.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut panel.search)
+                .hint_text(tr("Search transcript"))
+                .desired_width(f32::INFINITY),
+        );
+        let visible = panel.visible_segments();
+        if !panel.search.trim().is_empty() {
+            ui.label(
+                RichText::new(format!(
+                    "{} {} {} {}",
+                    visible.len(),
+                    tr("of"),
+                    panel.segments.len(),
+                    tr("segments match")
+                ))
+                .font(medium(12.0))
+                .color(t.text_muted),
+            );
+        }
         ScrollArea::vertical()
             .id_salt("record_panel_transcript")
             .max_height(220.0)
-            .stick_to_bottom(true)
+            .stick_to_bottom(panel.search.trim().is_empty())
             .show(ui, |ui| {
-                for segment in &panel.segments {
+                for segment in visible {
                     ui.label(
                         RichText::new(format!(
                             "{} {}: {}",
@@ -570,6 +825,126 @@ pub fn record_panel(ui: &mut Ui, t: &Theme, panel: &mut RecordPanel) -> Vec<Pane
     }
 
     actions
+}
+
+fn install_state_label(state: &InstallState) -> String {
+    match state {
+        InstallState::AwaitingConsent => "Menyiapkan unduhan".to_string(),
+        InstallState::Downloading { artifact } => match artifact {
+            ArtifactId::BinaryZip => "Mengunduh whisper.cpp".to_string(),
+            ArtifactId::Model => "Mengunduh model Whisper small q5_1".to_string(),
+        },
+        InstallState::Verifying { artifact } => match artifact {
+            ArtifactId::BinaryZip => "Memverifikasi whisper.cpp (SHA-256)".to_string(),
+            ArtifactId::Model => "Memverifikasi model (SHA-256)".to_string(),
+        },
+        InstallState::Extracting => "Mengekstrak whisper.cpp".to_string(),
+        InstallState::Installing => "Memasang engine".to_string(),
+        InstallState::Done => "Engine terpasang".to_string(),
+        InstallState::Cancelled => "Install dibatalkan".to_string(),
+        InstallState::Failed { reason } => format!("Install gagal: {reason}"),
+    }
+}
+
+/// The opt-in engine install: summary, then the full consent text, then
+/// progress. Two clicks before anything downloads; the confirm click is
+/// the only one that emits [`PanelAction::InstallEngine`].
+fn install_section(
+    ui: &mut Ui,
+    t: &Theme,
+    panel: &mut RecordPanel,
+    actions: &mut Vec<PanelAction>,
+) {
+    let tr = crate::i18n::tr;
+    let unavailable = matches!(panel.engine, EngineStatus::Unavailable { .. });
+    if !unavailable && panel.install_progress.is_none() && !panel.consent_pending {
+        return;
+    }
+    ui.add_space(4.0);
+    if panel.consent_pending {
+        // Step two: the full consent text, exactly as the coordinator
+        // built it from the plan (size, sources, license, folder).
+        let text = if panel.install_consent_text.is_empty() {
+            format!(
+                "Unduh engine transkrip lokal 199 MB (199253915 bytes) dari GitHub whisper.cpp dan Hugging Face, lisensi MIT, ke folder {}. Belum ada yang diunduh.",
+                panel.install_dir
+            )
+        } else {
+            panel.install_consent_text.clone()
+        };
+        ui.label(RichText::new(text).font(medium(12.0)).color(t.text_normal));
+        ui.horizontal(|ui| {
+            if Button::new(Look::Primary, tr("Confirm download"))
+                .size(Size::Sm)
+                .show(ui, t)
+                .clicked()
+            {
+                if let Some(action) = panel.press_install_confirm() {
+                    actions.push(action);
+                }
+            }
+            if Button::new(Look::Secondary, tr("Batal"))
+                .size(Size::Sm)
+                .show(ui, t)
+                .clicked()
+            {
+                panel.press_install_batal();
+            }
+        });
+        return;
+    }
+    if let Some(progress) = &panel.install_progress {
+        let percent = progress.fraction() * 100.0;
+        ui.add(
+            egui::ProgressBar::new(progress.fraction() as f32)
+                .fill(t.accent)
+                .desired_height(6.0),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} — {:.0}% ({:.1} / {:.1} MB)",
+                install_state_label(&progress.state),
+                percent,
+                progress.downloaded as f64 / 1_000_000.0,
+                progress.total as f64 / 1_000_000.0,
+            ))
+            .font(medium(12.0))
+            .color(t.text_muted),
+        );
+        if panel.install_busy()
+            && Button::new(Look::Secondary, tr("Cancel install"))
+                .size(Size::Sm)
+                .show(ui, t)
+                .clicked()
+        {
+            actions.push(PanelAction::CancelInstall);
+        }
+        if !panel.install_busy() && unavailable {
+            // Failed or cancelled: the summary and Install button below
+            // are the retry path, next to the honest error above.
+        } else {
+            return;
+        }
+    }
+    if unavailable {
+        ui.label(
+            RichText::new(format!(
+                "{} 199 MB (199253915 bytes): whisper.cpp dari GitHub + model Whisper small q5_1 dari Hugging Face, lisensi MIT, dipasang ke {}. {}",
+                tr("Optional local engine download:"),
+                panel.install_dir,
+                tr("Nothing downloads until you confirm."),
+            ))
+            .font(medium(12.0))
+            .color(t.text_muted),
+        );
+        if Button::new(Look::Secondary, tr("Install local engine"))
+            .size(Size::Sm)
+            .show(ui, t)
+            .clicked()
+        {
+            panel.press_install_request();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -664,6 +1039,81 @@ mod tests {
             }
             other => panic!("wrong action {other:?}"),
         }
+    }
+
+    #[test]
+    fn record_and_transcribe_is_one_click_and_stop_says_so() {
+        let mut panel = panel();
+        // No engine: honest refusal, nothing starts, no auto flag.
+        assert!(panel.press_record_and_transcribe().is_empty());
+        assert!(!panel.auto_transcribe && !panel.start_pending);
+        panel.engine = EngineStatus::Ready {
+            name: "whisper.cpp lokal".into(),
+        };
+        let actions = panel.press_record_and_transcribe();
+        assert_eq!(panel.source, SourceChoice::PerParticipant);
+        assert!(panel.auto_transcribe && panel.transcript_on);
+        assert_eq!(panel.stop_label(), "Stop & transcribe");
+        assert!(matches!(actions[0], PanelAction::StartTranscript { .. }));
+        assert_eq!(
+            actions[1],
+            PanelAction::StartRecording {
+                source: SourceChoice::PerParticipant
+            }
+        );
+        // A failed start drops the auto promise with it.
+        panel.recording_failed("disk penuh".into());
+        assert!(!panel.auto_transcribe);
+        assert_eq!(panel.stop_label(), "Stop recording");
+    }
+
+    #[test]
+    fn install_needs_two_clicks_and_search_filters_display() {
+        let mut panel = panel();
+        // First click only shows consent; confirm is the download ask.
+        assert!(panel.press_install_confirm().is_none());
+        panel.press_install_request();
+        assert!(panel.consent_pending);
+        panel.press_install_batal();
+        assert!(!panel.consent_pending);
+        panel.press_install_request();
+        assert_eq!(
+            panel.press_install_confirm(),
+            Some(PanelAction::InstallEngine)
+        );
+        assert!(!panel.consent_pending);
+        panel.install_progress = Some(Progress {
+            state: InstallState::Downloading {
+                artifact: ArtifactId::Model,
+            },
+            artifact_downloaded: 10,
+            artifact_total: 20,
+            downloaded: 10,
+            total: 20,
+        });
+        assert!(panel.install_busy());
+        panel.install_progress.as_mut().unwrap().state = InstallState::Done;
+        assert!(!panel.install_busy());
+
+        let segment = |name: &str, text: &str| Segment {
+            user_id: 1,
+            name: name.into(),
+            start: Duration::ZERO,
+            end: Duration::from_secs(2),
+            text: text.into(),
+            marks: Vec::new(),
+        };
+        panel.segments = vec![
+            segment("Raka", "Deploy besok pagi"),
+            segment("Riko", "Siap, dicatat"),
+        ];
+        assert_eq!(panel.visible_segments().len(), 2);
+        panel.search = "DEPLOY".into();
+        assert_eq!(panel.visible_segments().len(), 1);
+        panel.search = "riko".into();
+        assert_eq!(panel.visible_segments()[0].name, "Riko");
+        panel.search = "tidak ada".into();
+        assert!(panel.visible_segments().is_empty());
     }
 
     #[test]

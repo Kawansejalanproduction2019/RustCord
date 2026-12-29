@@ -17,10 +17,12 @@
 //! need one stream per participant on top of the call and the game.
 //! Vosk has no official Indonesian model. So this plugin bundles NO
 //! engine and never pretends otherwise: [`NoEngine`] is the default and
-//! says so in the panel. The honest path that works today is importing a
-//! recording file: if the user has a local whisper.cpp binary and model,
-//! [`ExternalWhisperCpp`] runs it entirely on this PC; without one, the
-//! import reports that no engine is available instead of faking text.
+//! says so in the panel. The engine is installed in-app only after the
+//! user's explicit consent (a ~199 MB download, stated before it starts),
+//! or the user points the settings at a whisper.cpp binary and model they
+//! already have ([`ExternalWhisperCpp`], runs entirely on this PC).
+//! Nothing downloads without that consent; without an engine, importing
+//! reports that none is available instead of faking text.
 //!
 //! Recording itself lives in the voice crate (`record.rs`); this module
 //! owns the notes. Both start only from an explicit panel click.
@@ -56,7 +58,7 @@ pub const STT_GATE: &[ModelGate] = &[
 
 /// The one-line truth the panel shows when no engine is configured.
 pub const NO_ENGINE_MESSAGE: &str =
-    "Belum ada engine transkrip lokal. Model Indonesia yang cukup akurat terlalu besar untuk dibundel (whisper small 466 MB); tiny/base salah 52%/33% kata. Rekaman tetap jalan; transkrip dari file bisa diproses lokal bila whisper.cpp + model dipasang sendiri.";
+    "Belum ada engine transkrip lokal. Pasang engine di dalam aplikasi dengan persetujuan eksplisit (unduhan sekitar 199 MB), atau arahkan pengaturan ke whisper.cpp + model yang sudah ada di PC ini. Tanpa engine rekaman tetap jalan dan tidak ada teks yang dikarang.";
 
 // ---------------------------------------------------------------------------
 // Participants, filter, segments
@@ -91,6 +93,7 @@ impl ParticipantFilter {
 pub enum Mark {
     Decision,
     Task { assignee: Option<String> },
+    Question,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -202,7 +205,59 @@ const TASK_CUES: &[&str] = &[
     "assign",
 ];
 
-/// Classify one utterance. Returns decision and/or task marks.
+/// Question phrases that count anywhere in the utterance (word-ish).
+const QUESTION_PHRASES: &[&str] = &[
+    "tolong jawab",
+    "mohon dijawab",
+    "bisa jelaskan",
+    "tolong jelaskan",
+    "ada yang tahu",
+    "pertanyaannya",
+    "question:",
+    "can someone explain",
+    "anyone know",
+];
+/// Bare question words count only as the first word: STT punctuation is
+/// unreliable, but "kapan-kapan kita bahas" or "siapa saja boleh ikut"
+/// mid-sentence must not become a question in the summary.
+const QUESTION_STARTERS: &[&str] = &[
+    "apakah",
+    "kapan",
+    "siapa",
+    "bagaimana",
+    "kenapa",
+    "mengapa",
+    "dimana",
+    "berapa",
+    "bisakah",
+    "maukah",
+    "sudahkah",
+    "belumkah",
+];
+
+fn is_question(text: &str, lower: &str) -> bool {
+    if text.contains('?') {
+        return true;
+    }
+    if QUESTION_PHRASES.iter().any(|cue| keyword_hit(text, cue)) {
+        return true;
+    }
+    let mut words = lower.split_whitespace();
+    let first = words
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    let second = words
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| !c.is_alphanumeric());
+    // A hyphenated first token ("kapan-kapan") is not the bare word, and
+    // "siapa saja boleh ikut" is a statement, not a question.
+    (QUESTION_STARTERS.contains(&first) && second != "saja")
+        || lower.trim_start().starts_with("di mana ")
+}
+
+/// Classify one utterance. Returns decision, task and/or question marks.
 pub fn classify(text: &str) -> Vec<Mark> {
     let lower = text.to_lowercase();
     let mut marks = Vec::new();
@@ -213,6 +268,9 @@ pub fn classify(text: &str) -> Vec<Mark> {
         marks.push(Mark::Task {
             assignee: assignee(text, &lower),
         });
+    }
+    if is_question(text, &lower) {
+        marks.push(Mark::Question);
     }
     marks
 }
@@ -302,14 +360,171 @@ pub fn timestamp(at: Duration) -> String {
 pub struct Summary {
     pub decisions: Vec<Segment>,
     pub tasks: Vec<Segment>,
+    pub questions: Vec<Segment>,
     /// (name, spoken seconds, segment count), most talkative first.
     pub speakers: Vec<(String, f64, usize)>,
 }
 
 impl Summary {
     pub fn is_empty(&self) -> bool {
-        self.decisions.is_empty() && self.tasks.is_empty() && self.speakers.is_empty()
+        self.decisions.is_empty()
+            && self.tasks.is_empty()
+            && self.questions.is_empty()
+            && self.speakers.is_empty()
     }
+}
+
+/// One participant's speaking timeline: their segments merged into
+/// turns (overlapping or touching intervals become one turn).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeakerTimeline {
+    pub user_id: u64,
+    pub name: String,
+    /// Merged speaking intervals, in time order.
+    pub intervals: Vec<(Duration, Duration)>,
+    /// Total speaking seconds (own overlaps counted once).
+    pub talk_seconds: f64,
+    /// Share of all speaking time, 0.0..=1.0 (overlaps count for each
+    /// speaker, so shares still sum to 1.0).
+    pub talk_share: f64,
+    pub longest_turn_seconds: f64,
+    /// Merged turns, not raw segments.
+    pub turn_count: usize,
+    pub segment_count: usize,
+    /// Seconds this participant spoke while at least one other
+    /// participant was also speaking.
+    pub overlap_seconds: f64,
+}
+
+/// A stretch with nobody speaking, inside the noted span.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SilenceGap {
+    pub start: Duration,
+    pub end: Duration,
+    pub seconds: f64,
+}
+
+/// The whole-call recap, derived from segments only.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallRecap {
+    /// First segment start / last segment end; `None` when empty.
+    pub start: Option<Duration>,
+    pub end: Option<Duration>,
+    /// Span from first start to last end, silence included.
+    pub duration_seconds: f64,
+    /// Participant names, most talkative first.
+    pub participants: Vec<String>,
+    pub participant_count: usize,
+    pub segment_count: usize,
+    /// Sum of per-participant speaking time (overlap counts per speaker).
+    pub total_talk_seconds: f64,
+    /// Seconds with two or more participants speaking at once.
+    pub overlap_seconds: f64,
+    /// Silence gaps strictly longer than 30 s, in time order. Leading
+    /// and trailing silence is unknown, so it is never reported.
+    pub silence_gaps: Vec<SilenceGap>,
+    pub decision_count: usize,
+    pub task_count: usize,
+    pub question_count: usize,
+    /// Most frequent content words (at least twice, stopwords and
+    /// speaker names excluded), count descending then word ascending,
+    /// so the result is deterministic. At most 8.
+    pub top_keywords: Vec<(String, usize)>,
+}
+
+/// Merge overlapping or touching intervals; input need not be sorted.
+fn merge_intervals(mut intervals: Vec<(Duration, Duration)>) -> Vec<(Duration, Duration)> {
+    intervals.retain(|(start, end)| end > start);
+    intervals.sort();
+    let mut merged: Vec<(Duration, Duration)> = Vec::new();
+    for (start, end) in intervals {
+        match merged.last_mut() {
+            Some((_, last_end)) if start <= *last_end => {
+                *last_end = (*last_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// (global overlap seconds, per-user overlap seconds) via a sweep line.
+/// A participant overlapping only themselves is not an overlap.
+fn overlap_stats(segments: &[Segment]) -> (f64, HashMap<u64, f64>) {
+    let mut events: Vec<(f64, u64, i32)> = Vec::new();
+    for s in segments {
+        if s.end > s.start {
+            events.push((s.start.as_secs_f64(), s.user_id, 1));
+            events.push((s.end.as_secs_f64(), s.user_id, -1));
+        }
+    }
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut active: HashMap<u64, i32> = HashMap::new();
+    let mut per_user: HashMap<u64, f64> = HashMap::new();
+    let mut global = 0.0;
+    let mut prev: Option<f64> = None;
+    let mut i = 0;
+    while i < events.len() {
+        let at = events[i].0;
+        if let Some(from) = prev {
+            let span = at - from;
+            let speakers: Vec<u64> = active
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(user, _)| *user)
+                .collect();
+            if span > 0.0 && speakers.len() >= 2 {
+                global += span;
+                for user in speakers {
+                    *per_user.entry(user).or_default() += span;
+                }
+            }
+        }
+        // Apply every event at this instant before the next span, so
+        // touching intervals never count as overlapping.
+        while i < events.len() && events[i].0 == at {
+            *active.entry(events[i].1).or_default() += events[i].2;
+            i += 1;
+        }
+        prev = Some(at);
+    }
+    (global, per_user)
+}
+
+const STOPWORDS: &[&str] = &[
+    "yang", "untuk", "dengan", "dari", "pada", "tidak", "akan", "sudah", "kita", "kami", "kamu",
+    "saya", "aku", "dia", "ini", "itu", "juga", "bisa", "ada", "jadi", "kalau", "tapi", "atau",
+    "dan", "di", "ke", "ya", "aja", "saja", "nanti", "lagi", "terus", "banget", "kayak", "gitu",
+    "the", "and", "for", "with", "that", "this", "you", "are", "have", "will", "just", "like",
+];
+
+fn top_keywords(segments: &[Segment]) -> Vec<(String, usize)> {
+    let names: HashSet<String> = segments
+        .iter()
+        .flat_map(|s| {
+            s.name
+                .to_lowercase()
+                .split(|c: char| !c.is_alphanumeric())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for segment in segments {
+        for word in segment
+            .text
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+        {
+            if word.chars().count() >= 4 && !STOPWORDS.contains(&word) && !names.contains(word) {
+                *counts.entry(word.to_string()).or_default() += 1;
+            }
+        }
+    }
+    let mut words: Vec<(String, usize)> = counts.into_iter().filter(|(_, n)| *n >= 2).collect();
+    words.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    words.truncate(8);
+    words
 }
 
 /// One transcript session. Starts only via [`Session::start_manual`].
@@ -400,6 +615,15 @@ impl Session {
             .collect();
         self.alerts.extend(alerts.iter().cloned());
         self.segments.push(segment.clone());
+        // Batch transcription ingests one participant at a time, so
+        // arrival order is not time order. Keep the notes sorted.
+        self.segments.sort_by(|a, b| {
+            a.start
+                .cmp(&b.start)
+                .then(a.end.cmp(&b.end))
+                .then(a.user_id.cmp(&b.user_id))
+        });
+        self.alerts.sort_by(|a, b| a.at.cmp(&b.at));
         Some(Ingested { segment, alerts })
     }
 
@@ -412,6 +636,9 @@ impl Session {
             }
             if segment.marks.iter().any(|m| matches!(m, Mark::Task { .. })) {
                 summary.tasks.push(segment.clone());
+            }
+            if segment.marks.contains(&Mark::Question) {
+                summary.questions.push(segment.clone());
             }
             let entry = talk
                 .entry(segment.user_id)
@@ -426,14 +653,172 @@ impl Session {
         summary
     }
 
-    /// The notes as a local markdown file: summary first (labelled
-    /// machine-marked), then the full timestamped transcript.
+    /// Segments whose text contains `query`, word-ish and
+    /// case-insensitive ("deploy" hits, "dep" and "deployment" do not;
+    /// a multi-word query matches as a phrase). Blank query, no hits.
+    /// Speaker names are not searched; the text is.
+    pub fn search(&self, query: &str) -> Vec<Segment> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.segments
+            .iter()
+            .filter(|segment| keyword_hit(&segment.text, &query))
+            .cloned()
+            .collect()
+    }
+
+    /// Per-participant speaking timeline, most talkative first.
+    pub fn speaker_timeline(&self) -> Vec<SpeakerTimeline> {
+        let (_, overlap) = overlap_stats(&self.segments);
+        let mut by_user: HashMap<u64, (String, Vec<(Duration, Duration)>, usize)> = HashMap::new();
+        for segment in &self.segments {
+            let entry = by_user
+                .entry(segment.user_id)
+                .or_insert_with(|| (segment.name.clone(), Vec::new(), 0));
+            entry.1.push((segment.start, segment.end));
+            entry.2 += 1;
+        }
+        let mut timelines: Vec<SpeakerTimeline> = by_user
+            .into_iter()
+            .map(|(user_id, (name, intervals, segment_count))| {
+                let intervals = merge_intervals(intervals);
+                let talk_seconds: f64 = intervals
+                    .iter()
+                    .map(|(start, end)| (*end - *start).as_secs_f64())
+                    .sum();
+                let longest_turn_seconds = intervals
+                    .iter()
+                    .map(|(start, end)| (*end - *start).as_secs_f64())
+                    .fold(0.0, f64::max);
+                SpeakerTimeline {
+                    user_id,
+                    name,
+                    turn_count: intervals.len(),
+                    intervals,
+                    talk_seconds,
+                    talk_share: 0.0,
+                    longest_turn_seconds,
+                    segment_count,
+                    overlap_seconds: overlap.get(&user_id).copied().unwrap_or(0.0),
+                }
+            })
+            .collect();
+        let total: f64 = timelines.iter().map(|t| t.talk_seconds).sum();
+        if total > 0.0 {
+            for timeline in &mut timelines {
+                timeline.talk_share = timeline.talk_seconds / total;
+            }
+        }
+        timelines.sort_by(|a, b| {
+            b.talk_seconds
+                .total_cmp(&a.talk_seconds)
+                .then(a.name.cmp(&b.name))
+                .then(a.user_id.cmp(&b.user_id))
+        });
+        timelines
+    }
+
+    /// Seconds with two or more participants speaking at once.
+    pub fn overlap_seconds(&self) -> f64 {
+        overlap_stats(&self.segments).0
+    }
+
+    /// The whole-call recap: span, participants, talk, overlap, long
+    /// silences, mark counts and top keywords.
+    pub fn recap(&self) -> CallRecap {
+        let timeline = self.speaker_timeline();
+        let start = self.segments.iter().map(|s| s.start).min();
+        let end = self.segments.iter().map(|s| s.end).max();
+        let union = merge_intervals(self.segments.iter().map(|s| (s.start, s.end)).collect());
+        let silence_gaps = union
+            .windows(2)
+            .filter_map(|pair| {
+                let seconds = (pair[1].0 - pair[0].1).as_secs_f64();
+                (seconds > 30.0).then_some(SilenceGap {
+                    start: pair[0].1,
+                    end: pair[1].0,
+                    seconds,
+                })
+            })
+            .collect();
+        let summary = self.summary();
+        CallRecap {
+            start,
+            end,
+            duration_seconds: match (start, end) {
+                (Some(start), Some(end)) => (end - start).as_secs_f64(),
+                _ => 0.0,
+            },
+            participants: timeline.iter().map(|t| t.name.clone()).collect(),
+            participant_count: timeline.len(),
+            segment_count: self.segments.len(),
+            total_talk_seconds: timeline.iter().map(|t| t.talk_seconds).sum(),
+            overlap_seconds: self.overlap_seconds(),
+            silence_gaps,
+            decision_count: summary.decisions.len(),
+            task_count: summary.tasks.len(),
+            question_count: summary.questions.len(),
+            top_keywords: top_keywords(&self.segments),
+        }
+    }
+
+    /// The notes as a local markdown file: recap, summary (labelled
+    /// machine-marked), speaker timeline, then the full transcript.
     pub fn render_markdown(&self, title: &str) -> String {
         let summary = self.summary();
+        let recap = self.recap();
         let mut out = format!("# Transkrip rapat — {title}\n\nCatatan lokal dari RustCord. Atribusi per pembicara dari stream masing-masing.\n");
+        out.push_str("\n## Rekap panggilan\n\n");
+        if recap.segment_count == 0 {
+            out.push_str("Belum ada ucapan yang tercatat.\n");
+        } else {
+            out.push_str(&format!(
+                "- Durasi tercatat: {:.0} detik ({} sampai {})\n",
+                recap.duration_seconds,
+                timestamp(recap.start.unwrap_or_default()),
+                timestamp(recap.end.unwrap_or_default())
+            ));
+            out.push_str(&format!(
+                "- Peserta ({}): {}\n",
+                recap.participant_count,
+                recap.participants.join(", ")
+            ));
+            out.push_str(&format!(
+                "- Total bicara: {:.0} detik, tumpang tindih bicara: {:.0} detik\n",
+                recap.total_talk_seconds, recap.overlap_seconds
+            ));
+            out.push_str(&format!(
+                "- Keputusan: {}, tugas: {}, pertanyaan: {}\n",
+                recap.decision_count, recap.task_count, recap.question_count
+            ));
+            if recap.silence_gaps.is_empty() {
+                out.push_str("- Jeda hening lebih dari 30 detik: tidak ada\n");
+            } else {
+                out.push_str("- Jeda hening lebih dari 30 detik:\n");
+                for gap in &recap.silence_gaps {
+                    out.push_str(&format!(
+                        "  - {} sampai {} ({:.0} detik)\n",
+                        timestamp(gap.start),
+                        timestamp(gap.end),
+                        gap.seconds
+                    ));
+                }
+            }
+            if !recap.top_keywords.is_empty() {
+                let words: Vec<String> = recap
+                    .top_keywords
+                    .iter()
+                    .map(|(word, count)| format!("{word} ({count}x)"))
+                    .collect();
+                out.push_str(&format!("- Kata kunci teratas: {}\n", words.join(", ")));
+            }
+        }
         out.push_str("\n## Ringkasan (ditandai mesin, periksa lagi)\n");
-        if summary.decisions.is_empty() && summary.tasks.is_empty() {
-            out.push_str("\nTidak ada keputusan/tugas yang tertandai.\n");
+        if summary.decisions.is_empty() && summary.tasks.is_empty() && summary.questions.is_empty()
+        {
+            out.push_str("\nTidak ada keputusan/tugas/pertanyaan yang tertandai.\n");
         }
         if !summary.decisions.is_empty() {
             out.push_str("\n### Keputusan\n");
@@ -470,15 +855,63 @@ impl Session {
                 }
             }
         }
+        if !summary.questions.is_empty() {
+            out.push_str("\n### Pertanyaan\n");
+            for s in &summary.questions {
+                out.push_str(&format!(
+                    "- {} {}: {}\n",
+                    timestamp(s.start),
+                    s.name,
+                    s.text
+                ));
+            }
+        }
         if !summary.speakers.is_empty() {
             out.push_str("\n### Pembicara\n");
             for (name, secs, count) in &summary.speakers {
                 out.push_str(&format!("- {name}: {secs:.0} detik, {count} ucapan\n"));
             }
         }
+        let timeline = self.speaker_timeline();
+        if !timeline.is_empty() {
+            out.push_str("\n### Linimasa pembicara\n");
+            for t in &timeline {
+                out.push_str(&format!(
+                    "- {}: {:.0} detik ({:.1}% waktu bicara), {} giliran, terpanjang {:.0} detik, tumpang tindih {:.0} detik\n",
+                    t.name,
+                    t.talk_seconds,
+                    t.talk_share * 100.0,
+                    t.turn_count,
+                    t.longest_turn_seconds,
+                    t.overlap_seconds
+                ));
+                for (start, end) in &t.intervals {
+                    out.push_str(&format!("  - {}-{}\n", timestamp(*start), timestamp(*end)));
+                }
+            }
+        }
         out.push_str("\n## Transkrip\n\n");
         for s in &self.segments {
             out.push_str(&format!("{} {}: {}\n", timestamp(s.start), s.name, s.text));
+        }
+        out
+    }
+
+    /// Search hits as markdown, for saving or sharing the result of a
+    /// [`Session::search`] without the whole transcript.
+    pub fn render_search_markdown(&self, query: &str) -> String {
+        let hits = self.search(query);
+        let mut out = format!("## Hasil pencarian: {}\n\n", query.trim());
+        if hits.is_empty() {
+            out.push_str("Tidak ada ucapan yang cocok.\n");
+        }
+        for s in &hits {
+            out.push_str(&format!(
+                "- {} {}: {}\n",
+                timestamp(s.start),
+                s.name,
+                s.text
+            ));
         }
         out
     }
@@ -566,7 +999,8 @@ impl SttEngine for NoEngine {
 /// A user-installed whisper.cpp (`whisper-cli`) plus a ggml model they
 /// chose. Runs as a child process with fixed arguments — no shell, paths
 /// passed as single arguments — and reads its JSON output. This is the
-/// "proses lokal bila engine ada" path; it is never downloaded silently.
+/// "proses lokal bila engine ada" path; the in-app engine installs only
+/// after explicit consent (~199 MB), never silently.
 pub struct ExternalWhisperCpp {
     pub program: PathBuf,
     pub model: PathBuf,
@@ -814,12 +1248,73 @@ pub fn import_file(
         .collect())
 }
 
+/// One file's outcome in a batch transcription. A failure is reported
+/// for that file only; the rest of the batch still runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranscribeFileResult {
+    pub participant: Participant,
+    pub path: PathBuf,
+    pub noted: Vec<Ingested>,
+    /// Honest per-file error text; `None` when the file was processed
+    /// (a filtered-out participant notes zero segments without error).
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BatchTranscribeReport {
+    pub results: Vec<TranscribeFileResult>,
+}
+
+impl BatchTranscribeReport {
+    pub fn total_noted(&self) -> usize {
+        self.results.iter().map(|r| r.noted.len()).sum()
+    }
+    pub fn failures(&self) -> usize {
+        self.results.iter().filter(|r| r.error.is_some()).count()
+    }
+}
+
+/// Transcribe one recording file per participant, sequentially, right
+/// after recording stops: each file keeps its owner's attribution, a
+/// broken file is reported and skipped, and the session's segments end
+/// up sorted by start time across all participants (ingest sorts).
+/// The session must already be on, like [`import_file`].
+pub fn transcribe_files(
+    session: &mut Session,
+    engine: &dyn SttEngine,
+    files: &[(Participant, PathBuf)],
+    language: &str,
+) -> BatchTranscribeReport {
+    let mut results = Vec::with_capacity(files.len());
+    for (participant, path) in files {
+        let (noted, error) = if !session.is_on() {
+            (
+                Vec::new(),
+                Some("sesi transkrip belum dinyalakan".to_string()),
+            )
+        } else {
+            match import_file(session, engine, path, participant, language) {
+                Ok(noted) => (noted, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            }
+        };
+        results.push(TranscribeFileResult {
+            participant: participant.clone(),
+            path: path.clone(),
+            noted,
+            error,
+        });
+    }
+    BatchTranscribeReport { results }
+}
+
 // ---------------------------------------------------------------------------
 // Plugin registration surface
 // ---------------------------------------------------------------------------
 
 /// Setting keys for the optional external engine. Both empty (the
-/// default) is [`NoEngine`]; nothing is ever downloaded.
+/// default) is [`NoEngine`] until the in-app engine is installed with
+/// the user's explicit consent (~199 MB download).
 pub const WHISPER_CLI: &str = "whisperCli";
 pub const WHISPER_MODEL: &str = "whisperModel";
 
@@ -845,7 +1340,7 @@ impl Plugin for MeetingTranscript {
         PluginMeta {
             id: ID,
             name: "Meeting Transcript",
-            description: "Local meeting notes from the voice panel: record your own mic, the room, or one file per participant, and note who said what with timestamps, machine-marked decisions and tasks, and keyword alerts when your name is mentioned. Recording and noting start only from your click, stop when you leave voice, and stay on this PC with one-click delete. No speech engine is bundled: Indonesian models accurate enough are too large (whisper small is 466 MB; tiny/base get 52%/33% of words wrong), so transcription runs only through a whisper.cpp you installed yourself, on a recording file you import.",
+            description: "Local meeting notes from the voice panel: record your own mic, the room, or one file per participant, and note who said what with timestamps, machine-marked decisions, tasks and questions, a speaker timeline with talk share, a call recap, transcript search, and keyword alerts when your name is mentioned. Recording and noting start only from your click, stop when you leave voice, and stay on this PC with one-click delete. No speech engine is bundled: install the local engine in-app only with your explicit consent (about a 199 MB download, stated before it starts), or point the settings at a whisper.cpp and model you already have. Nothing downloads without that consent, and transcription always runs on this PC.",
             authors: &["RustCord"],
             vencord_equivalent: None,
             default_enabled: false,
@@ -857,8 +1352,8 @@ impl Plugin for MeetingTranscript {
         vec![
             SettingDef::bool("alertOwnName", "Alert when my name is mentioned", "Show an alert when a noted speaker says your display name.", true),
             SettingDef::text("keywords", "Keyword alerts", "Extra words to alert on, separated by commas (for example: deadline, deploy, anggaran).", "deadline, deploy", false),
-            SettingDef::text(WHISPER_CLI, "whisper.cpp program (optional)", "Path to a whisper-cli program you installed yourself, for transcribing a recording file locally. Empty means no transcription engine: RustCord never downloads one or a model.", "", false),
-            SettingDef::text(WHISPER_MODEL, "whisper model (optional)", "Path to a ggml whisper model you downloaded yourself (for Indonesian, small or larger). Empty means no transcription engine.", "", false),
+            SettingDef::text(WHISPER_CLI, "whisper.cpp program (optional)", "Path to a whisper-cli program you already have, for transcribing recording files locally. Leave empty to use the in-app engine, which installs only after your explicit consent to about a 199 MB download; nothing downloads without that consent.", "", false),
+            SettingDef::text(WHISPER_MODEL, "whisper model (optional)", "Path to a ggml whisper model you already have (for Indonesian, small or larger). Leave empty to use the model from the in-app install you explicitly consented to (about 199 MB total).", "", false),
         ]
     }
 }
@@ -1175,6 +1670,217 @@ mod tests {
     }
 
     #[test]
+    fn questions_are_marked_narrowly() {
+        assert_eq!(classify("deploy-nya kapan?"), vec![Mark::Question]);
+        assert_eq!(classify("apakah jadwalnya berubah"), vec![Mark::Question]);
+        assert_eq!(
+            classify("bagaimana cara rollback-nya"),
+            vec![Mark::Question]
+        );
+        assert_eq!(
+            classify("tolong jawab pertanyaan soal anggaran tadi"),
+            vec![Mark::Question]
+        );
+        // Declarative uses are not questions.
+        assert!(classify("kapan-kapan kita bahas lagi").is_empty());
+        assert!(classify("siapa saja boleh ikut rapat ini").is_empty());
+        assert!(classify("jadwalnya sudah jelas untuk semua").is_empty());
+        let mut s = session();
+        s.ingest(&riko(), secs(0), secs(3), "kapan deploy berikutnya?")
+            .unwrap();
+        s.ingest(&raka(), secs(3), secs(6), "Jumat pagi").unwrap();
+        let summary = s.summary();
+        assert_eq!(summary.questions.len(), 1);
+        assert_eq!(summary.questions[0].name, "Riko");
+        let md = s.render_markdown("tanya");
+        assert!(md.contains("### Pertanyaan"));
+        assert!(md.contains("pertanyaan: 1"));
+    }
+
+    #[test]
+    fn search_is_wordish_and_case_insensitive() {
+        let mut s = session();
+        s.ingest(&raka(), secs(0), secs(3), "kita Deploy Jumat pagi")
+            .unwrap();
+        s.ingest(&riko(), secs(3), secs(6), "deployment-nya menunggu")
+            .unwrap();
+        s.ingest(&riko(), secs(6), secs(9), "deploy ulang bila gagal")
+            .unwrap();
+        let hits = s.search("DEPLOY");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name, "Raka");
+        assert_eq!(s.search("dep").len(), 0);
+        assert_eq!(s.search("deploy jumat").len(), 1, "phrase match");
+        assert!(s.search("   ").is_empty());
+        assert!(s.search("tidakada").is_empty());
+        let md = s.render_search_markdown("deploy");
+        assert!(md.contains("## Hasil pencarian: deploy"));
+        assert!(md.contains("[00:00] Raka: kita Deploy Jumat pagi"));
+    }
+
+    #[test]
+    fn timeline_merges_turns_share_longest_and_overlap() {
+        let mut s = session();
+        // Raka: 0-10 (two touching segments = one turn), 20-25.
+        s.ingest(&raka(), secs(0), secs(6), "pembuka rapat deploy")
+            .unwrap();
+        s.ingest(&raka(), secs(6), secs(10), "lanjut deploy deploy")
+            .unwrap();
+        s.ingest(&raka(), secs(20), secs(25), "penutup deploy")
+            .unwrap();
+        // Riko: 8-14, overlapping Raka 8-10 (2 s), then 70-75 after a
+        // 45 s silence gap (25 -> 70).
+        s.ingest(&riko(), secs(8), secs(14), "setuju deploy Jumat")
+            .unwrap();
+        s.ingest(
+            &riko(),
+            secs(70),
+            secs(75),
+            "satu lagi soal anggaran anggaran",
+        )
+        .unwrap();
+
+        let timeline = s.speaker_timeline();
+        assert_eq!(timeline.len(), 2);
+        let raka_t = &timeline[0];
+        assert_eq!(raka_t.name, "Raka");
+        assert_eq!(
+            raka_t.intervals,
+            vec![(secs(0), secs(10)), (secs(20), secs(25))]
+        );
+        assert_eq!(raka_t.talk_seconds, 15.0);
+        assert_eq!(raka_t.turn_count, 2);
+        assert_eq!(raka_t.segment_count, 3);
+        assert_eq!(raka_t.longest_turn_seconds, 10.0);
+        assert_eq!(raka_t.overlap_seconds, 2.0);
+        let riko_t = &timeline[1];
+        assert_eq!(riko_t.talk_seconds, 11.0);
+        assert_eq!(riko_t.overlap_seconds, 2.0);
+        assert!((raka_t.talk_share + riko_t.talk_share - 1.0).abs() < 1e-9);
+        assert!((raka_t.talk_share - 15.0 / 26.0).abs() < 1e-9);
+        assert_eq!(s.overlap_seconds(), 2.0);
+
+        let recap = s.recap();
+        assert_eq!(recap.start, Some(secs(0)));
+        assert_eq!(recap.end, Some(secs(75)));
+        assert_eq!(recap.duration_seconds, 75.0);
+        assert_eq!(recap.participants, vec!["Raka", "Riko"]);
+        assert_eq!(recap.participant_count, 2);
+        assert_eq!(recap.segment_count, 5);
+        assert_eq!(recap.total_talk_seconds, 26.0);
+        assert_eq!(recap.overlap_seconds, 2.0);
+        assert_eq!(recap.silence_gaps.len(), 1);
+        assert_eq!(recap.silence_gaps[0].start, secs(25));
+        assert_eq!(recap.silence_gaps[0].end, secs(70));
+        assert_eq!(recap.silence_gaps[0].seconds, 45.0);
+        // deploy x5, anggaran x2; deterministic order, names excluded.
+        assert_eq!(
+            recap.top_keywords,
+            vec![("deploy".to_string(), 5), ("anggaran".to_string(), 2)]
+        );
+        let md = s.render_markdown("rapat");
+        assert!(md.contains("## Rekap panggilan"));
+        assert!(md.contains("### Linimasa pembicara"));
+        assert!(md.contains("57.7% waktu bicara"));
+        assert!(md.contains("[00:25] sampai [01:10] (45 detik)"));
+    }
+
+    #[test]
+    fn recap_of_empty_session_is_zero_not_invented() {
+        let s = session();
+        let recap = s.recap();
+        assert_eq!(recap, CallRecap::default());
+        assert!(s.speaker_timeline().is_empty());
+        assert!(s.render_markdown("kosong").contains("Belum ada ucapan"));
+    }
+
+    /// Returns segments at decreasing offsets per call, so batch order
+    /// differs from time order and the sort has something to prove.
+    struct BatchFakeEngine(std::cell::Cell<u64>);
+    impl SttEngine for BatchFakeEngine {
+        fn status(&self) -> EngineStatus {
+            EngineStatus::Ready {
+                name: "batch-fake".into(),
+            }
+        }
+        fn transcribe_16k_wav(
+            &self,
+            _path: &Path,
+            _language: &str,
+        ) -> Result<Vec<RawSegment>, SttError> {
+            let at = self.0.get();
+            self.0.set(at.saturating_sub(10));
+            Ok(vec![RawSegment {
+                start: secs(at),
+                end: secs(at + 2),
+                text: format!("ucapan di detik {at}"),
+            }])
+        }
+    }
+
+    #[test]
+    fn batch_transcribe_continues_past_bad_file_and_sorts() {
+        let dir =
+            std::env::temp_dir().join(format!("rustcord-transcript-batch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raka_wav = dir.join("raka.wav");
+        let riko_wav = dir.join("riko.wav");
+        write_wav_16k(&raka_wav, &vec![0.0; 16_000]).unwrap();
+        write_wav_16k(&riko_wav, &vec![0.0; 16_000]).unwrap();
+        let junk = dir.join("junk.wav");
+        std::fs::write(&junk, b"bukan audio").unwrap();
+
+        let mut s = session();
+        let engine = BatchFakeEngine(std::cell::Cell::new(10));
+        let report = transcribe_files(
+            &mut s,
+            &engine,
+            &[
+                (raka(), raka_wav.clone()),
+                (riko(), junk),
+                (riko(), riko_wav),
+            ],
+            "id",
+        );
+        assert_eq!(report.results.len(), 3);
+        assert_eq!(report.total_noted(), 2);
+        assert_eq!(report.failures(), 1);
+        assert!(report.results[0].error.is_none());
+        assert!(
+            report.results[1]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("tidak terbaca")),
+            "bad file reported honestly: {:?}",
+            report.results[1].error
+        );
+        assert!(report.results[2].error.is_none(), "batch continued");
+        // Raka ingested at 10 s first, Riko at 0 s second; notes sorted.
+        let starts: Vec<Duration> = s.segments().iter().map(|seg| seg.start).collect();
+        assert_eq!(starts, vec![secs(0), secs(10)]);
+        assert_eq!(s.segments()[0].name, "Riko");
+        // Session off: every file errors, nothing noted, no panic.
+        let mut off = Session::new();
+        let report = transcribe_files(&mut off, &engine, &[(raka(), raka_wav)], "id");
+        assert_eq!(report.failures(), 1);
+        assert!(off.segments().is_empty());
+    }
+
+    #[test]
+    fn description_states_in_app_install_consent_and_size() {
+        let meta = MeetingTranscript.meta();
+        assert!(meta.description.contains("199 MB"), "{}", meta.description);
+        assert!(meta.description.contains("explicit consent"));
+        assert!(!meta.description.contains("never downloads"));
+        for setting in MeetingTranscript.settings() {
+            let text = format!("{setting:?}");
+            assert!(!text.contains("never downloads"), "{text}");
+        }
+        assert!(NO_ENGINE_MESSAGE.contains("199 MB"));
+        assert!(NO_ENGINE_MESSAGE.contains("persetujuan eksplisit"));
+    }
+
+    #[test]
     fn empty_whisper_settings_mean_no_engine() {
         let mut settings = PluginSettings::new(MeetingTranscript.settings(), Default::default());
         // Both empty by default: NoEngine, with the gate explanation.
@@ -1189,9 +1895,14 @@ mod tests {
             EngineStatus::Unavailable { .. }
         ));
         // Both set but missing on disk: unavailable, naming the program.
-        settings.set(WHISPER_MODEL, crate::SettingValue::Text("ggml-small.bin".into()));
+        settings.set(
+            WHISPER_MODEL,
+            crate::SettingValue::Text("ggml-small.bin".into()),
+        );
         match engine_from_settings(&settings).status() {
-            EngineStatus::Unavailable { reason } => assert!(reason.contains("whisper-cli"), "{reason}"),
+            EngineStatus::Unavailable { reason } => {
+                assert!(reason.contains("whisper-cli"), "{reason}")
+            }
             ready => panic!("missing files must not read as ready: {ready:?}"),
         }
     }

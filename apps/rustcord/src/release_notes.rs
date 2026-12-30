@@ -32,7 +32,7 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.14",
+    version: "0.4.62-fork.15",
     date: (2026, 12, 30),
     sections: &[
         Section {
@@ -40,7 +40,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
             changes: &[
                 ("Receive mixer.", "People are levelled automatically, with EQ, pan, focus mix and per-person denoise."),
                 ("Record audio.", "Record yourself, the room, or each person separately, only when you start it."),
-                ("Meeting transcript, installable in-app.", "With your consent it downloads the local engine (199 MB), then records and transcribes per speaker in one click."),
+                ("Meeting transcript, installable in-app.", "Consent downloads the local engine (199 MB) for one-click transcripts."),
                 ("Harmonizer and ambience scenes.", "Sing in harmony, or mix rain, cafe and lo-fi under your voice."),
                 ("Speaker timeline and call recap.", "Talk share, turns, overlap, silence gaps, decisions, tasks and questions, all local."),
             ],
@@ -48,7 +48,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Noise suppression back as it was.", "Voice Isolation and Custom suppression behave as before; only echo handling changed."),
+                ("Only your voice.", "Suppression cuts the room harder, and echo no longer swells."),
             ],
         },
         Section {

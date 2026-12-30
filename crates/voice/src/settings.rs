@@ -391,9 +391,6 @@ pub(crate) struct Processing {
     speech: Option<bool>,
     /// Frames left in which a key strike's ringing can't count as a voice.
     transient: u8,
-/// The gain cap while the far end is playing, and the last gain applied.
-    gain_cap: Option<f32>,
-    raised: f32,
 }
 impl Processing {
     /// 20 ms the speakers played: the echo canceller's reference (ignored while it is off).
@@ -416,27 +413,13 @@ impl Processing {
         } else {
             self.echo = None;
         }
-        // Before noise suppression, which handles soft speech badly. While the far
-        // end is playing, the gain may rise only a little past where it was: the
-        // canceller ducks your voice then, and learning the ducked level inflates
-        // the gain, so voice and room blast out when the far end stops (`agc.rs`).
-        let gain_cap = if self
-            .echo
-            .as_ref()
-            .is_some_and(|echo| echo.reference_recent())
-        {
-            Some(*self.gain_cap.get_or_insert(self.raised + 3.0))
-        } else {
-            self.gain_cap = None;
-            None
-        };
+        // Before noise suppression, which handles soft speech badly.
         let raised = if GAIN_CONTROL.load(Ordering::Acquire) {
-            self.agc.get_or_insert_default().apply(frame, gain_cap)
+            self.agc.get_or_insert_default().apply(frame)
         } else {
             self.agc = None;
             0.0
         };
-        self.raised = raised;
         if ISOLATION.load(Ordering::Acquire) {
             const HOP: usize = nnnoiseless::DenoiseState::FRAME_SIZE;
             let denoiser = self
@@ -457,11 +440,11 @@ impl Processing {
                 // (Its voice activity estimate comes with the denoising, at no extra cost.)
                 speech = speech.max(denoiser.process_frame(&mut output, &input));
                 for (sample, denoised) in hop.iter_mut().zip(output.iter()) {
-                    // RNNoise overshoots past the gain control's -1 dBFS ceiling by
-                    // about 1 dB; a soft knee rolls those peaks off instead of
-                    // hard-clipping them at full scale (the crackle), and takes
-                    // non-finite output to silence.
-                    *sample = crate::limiter::soft(denoised / 32_768.0);
+                    *sample = if denoised.is_finite() {
+                        (denoised / 32_768.0).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
             }
             // A voice is pitched, mostly below 2 kHz, and not a sudden broadband click. Only
@@ -481,6 +464,13 @@ impl Processing {
             self.denoiser = None;
             self.speech = None;
             self.transient = 0;
+        }
+        // The echo tail duck lands here, after noise suppression: ducking before
+        // it fed the denoiser a noise floor that kept sinking and swelling back,
+        // which it could not learn, so the room wind stayed audible in Voice
+        // Isolation. Suppression itself is untouched.
+        if let Some(echo) = self.echo.as_mut() {
+            echo.apply_duck(frame);
         }
         scale(frame, input_gain());
         let boost = f32::from_bits(BOOST_GAIN.load(Ordering::Acquire));

@@ -40,7 +40,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
             changes: &[
                 ("Receive mixer.", "People are levelled automatically, with EQ, pan, focus mix and per-person denoise."),
                 ("Record audio.", "Record yourself, the room, or each person separately, only when you start it."),
-                ("Meeting transcript, installable in-app.", "With your consent it downloads the local engine (199 MB), then records and transcribes per speaker in one click."),
+                ("Meeting transcript, installable in-app.", "Consent downloads the local engine (199 MB) for one-click transcripts."),
                 ("Harmonizer and ambience scenes.", "Sing in harmony, or mix rain, cafe and lo-fi under your voice."),
                 ("Speaker timeline and call recap.", "Talk share, turns, overlap, silence gaps, decisions, tasks and questions, all local."),
             ],
@@ -48,7 +48,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Only your voice.", "Voice Isolation and Custom suppression cut the room and background voices harder, and echo no longer swells between syllables."),
+                ("Only your voice.", "Suppression cuts the room harder, and echo no longer swells."),
             ],
         },
         Section {

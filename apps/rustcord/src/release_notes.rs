@@ -32,7 +32,7 @@ pub struct ReleaseNotes {
 }
 
 pub const NOTES: ReleaseNotes = ReleaseNotes {
-    version: "0.4.62-fork.14",
+    version: "0.4.62-fork.15",
     date: (2026, 12, 30),
     sections: &[
         Section {
@@ -48,7 +48,7 @@ pub const NOTES: ReleaseNotes = ReleaseNotes {
         Section {
             kind: Kind::Fixed,
             changes: &[
-                ("Noise suppression back as it was.", "Voice Isolation and Custom suppression behave as before; only echo handling changed."),
+                ("Only your voice.", "Voice Isolation and Custom suppression cut the room and background voices harder, and echo no longer swells between syllables."),
             ],
         },
         Section {

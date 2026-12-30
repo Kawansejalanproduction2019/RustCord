@@ -31,9 +31,6 @@ const HOP: usize = 480;
 
 /// A played frame this loud (dBFS) counts as the far end talking.
 const REFERENCE_LOUD_DB: f32 = -50.0;
-/// Frames (20 ms) the reference still counts as active after its last loud frame:
-/// syllable gaps, and the canceller's suppressor settling after the far end stops.
-const REFERENCE_HOLD: u64 = 15;
 /// The reverb tail window after the last loud reference frame, in frames: it starts
 /// once a syllable gap is over (120 ms) and covers the echo delay plus the room's
 /// decay (600 ms).
@@ -68,8 +65,11 @@ pub(crate) struct Canceller {
     last_loud_played: Option<u64>,
     /// Frames since your own loud voiced frame.
     own_loud_age: u16,
-    /// The tail duck's current gain.
+    /// The tail duck's current gain, and the gain this frame ramps to. The duck
+    /// is decided here, on the canceller's output, but applied by
+    /// [`Canceller::apply_duck`] after noise suppression (see `settings.rs`).
     duck: f32,
+    duck_target: f32,
 }
 impl Default for Canceller {
     fn default() -> Self {
@@ -98,6 +98,7 @@ impl Default for Canceller {
             last_loud_played: None,
             own_loud_age: u16::MAX,
             duck: 1.0,
+            duck_target: 1.0,
         }
     }
 }
@@ -113,12 +114,6 @@ impl Canceller {
             // stream format fails, and this one is fixed.)
             let _ = self.apm.process_render_f32(&[hop], &mut [&mut self.scratch]);
         }
-    }
-    /// The far end is talking, or stopped within the last 300 ms: the gain control
-    /// must not adapt to the voice the canceller is ducking meanwhile.
-    pub fn reference_recent(&self) -> bool {
-        self.last_loud_played
-            .is_some_and(|loud| self.capture_index.saturating_sub(loud) <= REFERENCE_HOLD)
     }
     /// 20 ms of microphone, with the echo taken out in place.
     pub fn capture(&mut self, frame: &mut Frame) {
@@ -159,6 +154,12 @@ impl Canceller {
         } else {
             target
         };
+        self.duck_target = target;
+    }
+    /// Apply this frame's tail duck, after noise suppression has seen the
+    /// steady room. Ramps over 5 ms so it never clicks.
+    pub fn apply_duck(&mut self, frame: &mut Frame) {
+        let target = self.duck_target;
         if self.duck != target {
             let step = (target - self.duck) / DUCK_RAMP as f32;
             for (index, sample) in frame.iter_mut().enumerate() {
@@ -232,6 +233,7 @@ mod tests {
             canceller.played(&played);
             let mut heard = frame(&mic, k);
             canceller.capture(&mut heard);
+            canceller.apply_duck(&mut heard);
             out.extend_from_slice(&heard);
         }
         let second = 3 * 48_000..4 * 48_000;
@@ -252,6 +254,7 @@ mod tests {
             canceller.played(&frame(&far, k));
             let mut heard = frame(&echo, k);
             canceller.capture(&mut heard);
+            canceller.apply_duck(&mut heard);
             out.extend_from_slice(&heard);
         }
         let second = 3 * 48_000..4 * 48_000;
@@ -279,24 +282,22 @@ mod tests {
         };
         for k in 0..100 {
             canceller.played(&frame(&far, k));
-            canceller.capture(&mut frame(&echo, k));
+            let mut heard = frame(&echo, k);
+            canceller.capture(&mut heard);
+            canceller.apply_duck(&mut heard);
         }
-        assert!(canceller.reference_recent(), "the far end just talked");
         let (mut heard, mut ducked) = (0.0f64, 0.0f64);
         for k in 0..30 {
             canceller.played(&[0.0; 960]);
             let mut mic = tail_frame();
             let input = mic;
             canceller.capture(&mut mic);
+            canceller.apply_duck(&mut mic);
             if (10..25).contains(&k) {
                 heard += input.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
                 ducked += mic.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
             }
         }
-        assert!(
-            !canceller.reference_recent(),
-            "600 ms after the far end stopped"
-        );
         let duck_db = 10.0 * (heard / ducked.max(1e-20)).log10();
         assert!(duck_db > 8.0, "the tail is only {duck_db:.1} dB down");
         // Your voice, starting right after: a 200 Hz harmonic stack at -30 dBFS.
@@ -312,6 +313,7 @@ mod tests {
             let mut mic = voice(k * 960);
             let input = mic;
             canceller.capture(&mut mic);
+            canceller.apply_duck(&mut mic);
             if k >= 5 {
                 spoken += input.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
                 kept += mic.iter().map(|s| f64::from(*s).powi(2)).sum::<f64>();
@@ -355,6 +357,7 @@ mod tests {
             inputs.extend_from_slice(&frame);
             canceller.played(&[0.0; 960]);
             canceller.capture(&mut frame);
+            canceller.apply_duck(&mut frame);
             outputs.extend_from_slice(&frame);
         }
         let delta = |a: usize, b: usize| {
